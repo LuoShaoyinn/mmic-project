@@ -79,6 +79,14 @@ wheels = [
 ]
 
 [[package]]
+name = "astra-pro"
+version = "0.1.0"
+source = { git = "https://github.com/LuoShaoyinn/astra-pro-py.git#9701398a64b75243289993660695dfcb19023404" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[[package]]
 name = "av"
 version = "19.0.2"
 source = { registry = "https://pypi.org/simple" }
@@ -400,18 +408,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ed/b4/e5857aaf3896ac8047ecb671626fef27a992fac313250f7d263f96d4a1aa/dracopy-2.2.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:8757de610489438ec4ff49beb33036791df323dfb2ff9aa71a09b4f730b933e5", size = 6039932, upload-time = "2026-10-07T20:37:03.282Z" },
     { url = "https://files.pythonhosted.org/packages/e7/31/7b39252c72eedaeb662b2ddaeec98f1a0426b8dc567105f17f344939aec2/dracopy-2.2.0-cp314-cp314t-win32.whl", hash = "sha256:d41afdac5c018620afca3b332ef779f4408fd87b70b699fe4920b181c8d2e3cb", size = 4619599, upload-time = "2026-10-07T20:37:06.044Z" },
     { url = "https://files.pythonhosted.org/packages/1f/c0/1e157cac1a967a6647db16418e2f6d81b21844aa42ba45be25d2339f34ad/dracopy-2.2.0-cp314-cp314t-win_amd64.whl", hash = "sha256:225bd07673fbbcc3806aae7fb145f1b4b1e2f5da6289a0b6e98c31412862e08a", size = 5318179, upload-time = "2026-10-07T20:37:04.646Z" },
-]
-
-[[package]]
-name = "dynamixel-sdk"
-version = "4.1.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pyserial" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/c0/93/87fb2aa84c173a93397ed165827853a54177d13e55dc3e240f400bc00247/dynamixel_sdk-4.1.0.tar.gz", hash = "sha256:9ffcc12ab72623f4bf6c0e1df8cd256a1fa19a7099204c002ff9b7fc0027e26d", size = 29655, upload-time = "2026-09-14T04:42:20.029Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/01/4a/c58bf575b5eec48ac3fe54c74c1fdd5a456ac8b03249f5e53dc0be503041/dynamixel_sdk-4.1.0-py3-none-any.whl", hash = "sha256:4cb91491edcb5c0b9d7eda34935c26ae6a37c1fe766cc6c4b58bc6583fb941f2", size = 103484, upload-time = "2026-09-14T04:42:18.661Z" },
 ]
 
 [[package]]
@@ -889,6 +885,7 @@ name = "mmic-project"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "astra-pro" },
     { name = "genesis-world" },
     { name = "matplotlib" },
     { name = "quadrants" },
@@ -916,9 +913,6 @@ cuda132 = [
     { name = "onnxruntime-gpu" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" } },
     { name = "triton", version = "3.9.0", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux'" },
-]
-hardware = [
-    { name = "dynamixel-sdk" },
 ]
 metal = [
     { name = "onnxruntime" },
@@ -953,7 +947,7 @@ requires-dist = [
     { name = "amd-torch-device-gfx110x", marker = "extra == 'rocm-gfx1100'", specifier = "==2.14.0+rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "amd-torch-device-gfx12-0", marker = "extra == 'rocm-gfx1200'", specifier = "==2.14.0+rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "amd-torch-device-gfx1200", marker = "extra == 'rocm-gfx1200'", specifier = "==2.14.0+rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
-    { name = "dynamixel-sdk", marker = "extra == 'hardware'", specifier = ">=3.7.31" },
+    { name = "astra-pro", git = "https://github.com/LuoShaoyinn/astra-pro-py.git" },
     { name = "genesis-world", specifier = ">=1.4.6,<1.5" },
     { name = "matplotlib" },
     { name = "onnxruntime", marker = "extra == 'metal'" },
@@ -987,7 +981,7 @@ requires-dist = [
     { name = "triton", marker = "extra == 'rocm-gfx1100'", specifier = "==3.9.0+git0a6e13e6.rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/", conflict = { package = "mmic-project", extra = "rocm-gfx1100" } },
     { name = "triton", marker = "extra == 'rocm-gfx1200'", specifier = "==3.9.0+git0a6e13e6.rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/", conflict = { package = "mmic-project", extra = "rocm-gfx1200" } },
 ]
-provides-extras = ["hardware", "cuda", "cuda130", "cuda132", "rocm-gfx1100", "rocm-gfx1200", "metal"]
+provides-extras = ["cuda", "cuda130", "cuda132", "rocm-gfx1100", "rocm-gfx1200", "metal"]
 
 [[package]]
 name = "moviepy"
@@ -1784,15 +1778,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e4/11/b213bebff182584360cb8d17c72c1677fec5c5c228de439e63bcf8ab1c8f/pyparsing-3.3.3.tar.gz", hash = "sha256:928ae7e20211f3b6f3915a72f06a0cfd29ab9d24279dd6346b6b1a7146397d36", size = 1050487, upload-time = "2026-09-20T20:59:05.609Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/38/bb/d215ee7c73b61497b28a5503f9f53523f294fcc936762b7caf90e0c1c2b5/pyparsing-3.3.3-py3-none-any.whl", hash = "sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4", size = 126420, upload-time = "2026-09-20T20:59:04.025Z" },
-]
-
-[[package]]
-name = "pyserial"
-version = "3.5"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1e/7d/ae3f0a63f41e4d2f6cb66a5b57197850f919f59e558159a4dd3a818f5082/pyserial-3.5.tar.gz", hash = "sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb", size = 159125, upload-time = "2020-11-23T03:59:15.045Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/bc/587a445451b253b285629263eb51c2d8e9bcea4fc97826266d186f96f558/pyserial-3.5-py2.py3-none-any.whl", hash = "sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0", size = 90585, upload-time = "2020-11-23T03:59:13.41Z" },
 ]
 
 [[package]]

@@ -12,6 +12,7 @@ dependencies = [
     "setuptools<80.0.0",
     "torchrl==0.14.0",
     "tensorboard>=2.20,<3",
+    "astra-pro",
 ]
 
 [project.optional-dependencies]
@@ -88,6 +89,7 @@ triton = [
     { index = "rocm102", extra = "rocm-gfx1100" },
     { index = "rocm102", extra = "rocm-gfx1200" },
 ]
+astra-pro = { git = "https://github.com/LuoShaoyinn/astra-pro-py.git" }
 
 [[tool.uv.index]]
 name = "cuda130"
