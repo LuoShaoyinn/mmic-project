@@ -13,8 +13,10 @@ dependencies = [
 # Genesis simulation & RL training stack (combine with --extra rocm-gfx1100 / cuda* / metal).
 gs = [
     "torch",
-    "quadrants",
-    "genesis-world>=1.4.6,<1.5",
+    "quadrants==1.5.0",
+    "genesis-world==1.5.1",
+    "gs-nyx",
+    "gs-nyx-plugin",
     "matplotlib",
     "setuptools<80.0.0",
     "torchrl==0.14.0",
