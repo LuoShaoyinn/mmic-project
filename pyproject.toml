@@ -5,6 +5,13 @@ description = "Genesis simulation and sim-to-real robotics experiments"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
+    "numpy",
+    "astra-pro",
+]
+
+[project.optional-dependencies]
+# Genesis simulation & RL training stack (combine with --extra rocm-gfx1100 / cuda* / metal).
+gs = [
     "torch",
     "quadrants",
     "genesis-world>=1.4.6,<1.5",
@@ -12,10 +19,7 @@ dependencies = [
     "setuptools<80.0.0",
     "torchrl==0.14.0",
     "tensorboard>=2.20,<3",
-    "astra-pro",
 ]
-
-[project.optional-dependencies]
 # Keep the existing CUDA extra on the CUDA 13.0 index.
 cuda = ["torch", "triton; sys_platform == 'linux'", "onnxruntime-gpu"]
 cuda130 = ["torch", "triton; sys_platform == 'linux'", "onnxruntime-gpu"]

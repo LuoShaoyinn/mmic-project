@@ -886,16 +886,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "astra-pro" },
-    { name = "genesis-world" },
-    { name = "matplotlib" },
-    { name = "quadrants" },
-    { name = "setuptools" },
-    { name = "tensorboard" },
-    { name = "torch", version = "2.14.0+rocm10.2.0", source = { registry = "https://stable.repo.amd.com/rocm/whl-next/" }, marker = "extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200' or extra == 'extra-12-mmic-project-cuda' and (extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-metal') or extra == 'extra-12-mmic-project-cuda130' and (extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-metal') or extra == 'extra-12-mmic-project-cuda132' and extra == 'extra-12-mmic-project-metal'" },
-    { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-cuda' and (extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-cuda130' and (extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-cuda132' and (extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-rocm-gfx1100' and extra == 'extra-12-mmic-project-rocm-gfx1200' or extra != 'extra-12-mmic-project-cuda' and extra != 'extra-12-mmic-project-cuda130' and extra != 'extra-12-mmic-project-cuda132' and extra != 'extra-12-mmic-project-rocm-gfx1100' and extra != 'extra-12-mmic-project-rocm-gfx1200'" },
-    { name = "torch", version = "2.14.1+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-12-mmic-project-cuda' or extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-cuda132' and (extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-metal' and (extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-rocm-gfx1100' and extra == 'extra-12-mmic-project-rocm-gfx1200'" },
-    { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-cuda' and (extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-cuda130' and (extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-metal' and (extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-rocm-gfx1100' and extra == 'extra-12-mmic-project-rocm-gfx1200'" },
-    { name = "torchrl" },
+    { name = "numpy" },
 ]
 
 [package.optional-dependencies]
@@ -913,6 +904,18 @@ cuda132 = [
     { name = "onnxruntime-gpu" },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" } },
     { name = "triton", version = "3.9.0", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform == 'linux'" },
+]
+gs = [
+    { name = "genesis-world" },
+    { name = "matplotlib" },
+    { name = "quadrants" },
+    { name = "setuptools" },
+    { name = "tensorboard" },
+    { name = "torch", version = "2.14.0+rocm10.2.0", source = { registry = "https://stable.repo.amd.com/rocm/whl-next/" }, marker = "extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200' or extra == 'extra-12-mmic-project-cuda' and (extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-metal') or extra == 'extra-12-mmic-project-cuda130' and (extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-metal') or extra == 'extra-12-mmic-project-cuda132' and extra == 'extra-12-mmic-project-metal'" },
+    { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-cuda' and (extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-cuda130' and (extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-cuda132' and (extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-rocm-gfx1100' and extra == 'extra-12-mmic-project-rocm-gfx1200' or extra != 'extra-12-mmic-project-cuda' and extra != 'extra-12-mmic-project-cuda130' and extra != 'extra-12-mmic-project-cuda132' and extra != 'extra-12-mmic-project-rocm-gfx1100' and extra != 'extra-12-mmic-project-rocm-gfx1200'" },
+    { name = "torch", version = "2.14.1+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-12-mmic-project-cuda' or extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-cuda132' and (extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-metal' and (extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-rocm-gfx1100' and extra == 'extra-12-mmic-project-rocm-gfx1200'" },
+    { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "extra == 'extra-12-mmic-project-cuda132' or extra == 'extra-12-mmic-project-cuda' and (extra == 'extra-12-mmic-project-cuda130' or extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-cuda130' and (extra == 'extra-12-mmic-project-metal' or extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-metal' and (extra == 'extra-12-mmic-project-rocm-gfx1100' or extra == 'extra-12-mmic-project-rocm-gfx1200') or extra == 'extra-12-mmic-project-rocm-gfx1100' and extra == 'extra-12-mmic-project-rocm-gfx1200'" },
+    { name = "torchrl" },
 ]
 metal = [
     { name = "onnxruntime" },
@@ -948,15 +951,16 @@ requires-dist = [
     { name = "amd-torch-device-gfx12-0", marker = "extra == 'rocm-gfx1200'", specifier = "==2.14.0+rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "amd-torch-device-gfx1200", marker = "extra == 'rocm-gfx1200'", specifier = "==2.14.0+rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "astra-pro", git = "https://github.com/LuoShaoyinn/astra-pro-py.git" },
-    { name = "genesis-world", specifier = ">=1.4.6,<1.5" },
-    { name = "matplotlib" },
+    { name = "genesis-world", marker = "extra == 'gs'", specifier = ">=1.4.6,<1.5" },
+    { name = "matplotlib", marker = "extra == 'gs'" },
+    { name = "numpy" },
     { name = "onnxruntime", marker = "extra == 'metal'" },
     { name = "onnxruntime-gpu", marker = "extra == 'cuda'" },
     { name = "onnxruntime-gpu", marker = "extra == 'cuda130'" },
     { name = "onnxruntime-gpu", marker = "extra == 'cuda132'" },
     { name = "onnxruntime-migraphx", marker = "extra == 'rocm-gfx1100'" },
     { name = "onnxruntime-migraphx", marker = "extra == 'rocm-gfx1200'" },
-    { name = "quadrants" },
+    { name = "quadrants", marker = "extra == 'gs'" },
     { name = "rocm", extras = ["libraries"], marker = "extra == 'rocm-gfx1100'", specifier = "==10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "rocm", extras = ["libraries"], marker = "extra == 'rocm-gfx1200'", specifier = "==10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "rocm-sdk-core", marker = "extra == 'rocm-gfx1100'", specifier = "==10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
@@ -965,23 +969,23 @@ requires-dist = [
     { name = "rocm-sdk-device-gfx1200", marker = "extra == 'rocm-gfx1200'", specifier = "==10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "rocm-sdk-libraries", marker = "extra == 'rocm-gfx1100'", specifier = "==10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
     { name = "rocm-sdk-libraries", marker = "extra == 'rocm-gfx1200'", specifier = "==10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/" },
-    { name = "setuptools", specifier = "<80.0.0" },
-    { name = "tensorboard", specifier = ">=2.20,<3" },
-    { name = "torch" },
+    { name = "setuptools", marker = "extra == 'gs'", specifier = "<80.0.0" },
+    { name = "tensorboard", marker = "extra == 'gs'", specifier = ">=2.20,<3" },
     { name = "torch", marker = "extra == 'cuda'", index = "https://download.pytorch.org/whl/cu130", conflict = { package = "mmic-project", extra = "cuda" } },
     { name = "torch", marker = "extra == 'cuda130'", index = "https://download.pytorch.org/whl/cu130", conflict = { package = "mmic-project", extra = "cuda130" } },
     { name = "torch", marker = "extra == 'cuda132'", index = "https://download.pytorch.org/whl/cu132", conflict = { package = "mmic-project", extra = "cuda132" } },
+    { name = "torch", marker = "extra == 'gs'" },
     { name = "torch", marker = "extra == 'metal'", index = "https://pypi.org/simple", conflict = { package = "mmic-project", extra = "metal" } },
     { name = "torch", extras = ["device-gfx1100"], marker = "extra == 'rocm-gfx1100'", specifier = "==2.14.0+rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/", conflict = { package = "mmic-project", extra = "rocm-gfx1100" } },
     { name = "torch", extras = ["device-gfx1200"], marker = "extra == 'rocm-gfx1200'", specifier = "==2.14.0+rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/", conflict = { package = "mmic-project", extra = "rocm-gfx1200" } },
-    { name = "torchrl", specifier = "==0.14.0" },
+    { name = "torchrl", marker = "extra == 'gs'", specifier = "==0.14.0" },
     { name = "triton", marker = "sys_platform == 'linux' and extra == 'cuda'", index = "https://download.pytorch.org/whl/cu130", conflict = { package = "mmic-project", extra = "cuda" } },
     { name = "triton", marker = "sys_platform == 'linux' and extra == 'cuda130'", index = "https://download.pytorch.org/whl/cu130", conflict = { package = "mmic-project", extra = "cuda130" } },
     { name = "triton", marker = "sys_platform == 'linux' and extra == 'cuda132'", index = "https://download.pytorch.org/whl/cu132", conflict = { package = "mmic-project", extra = "cuda132" } },
     { name = "triton", marker = "extra == 'rocm-gfx1100'", specifier = "==3.9.0+git0a6e13e6.rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/", conflict = { package = "mmic-project", extra = "rocm-gfx1100" } },
     { name = "triton", marker = "extra == 'rocm-gfx1200'", specifier = "==3.9.0+git0a6e13e6.rocm10.2.0", index = "https://stable.repo.amd.com/rocm/whl-next/", conflict = { package = "mmic-project", extra = "rocm-gfx1200" } },
 ]
-provides-extras = ["cuda", "cuda130", "cuda132", "rocm-gfx1100", "rocm-gfx1200", "metal"]
+provides-extras = ["gs", "cuda", "cuda130", "cuda132", "rocm-gfx1100", "rocm-gfx1200", "metal"]
 
 [[package]]
 name = "moviepy"
