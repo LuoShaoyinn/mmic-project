@@ -216,6 +216,12 @@
       </geometry>
       <material name="robodyno_dark" />
     </visual>
+    <collision>
+      <origin xyz="0 0.0315 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.056 0.063 0.040" />
+      </geometry>
+    </collision>
   </link>
   <joint name="gripper_mount" type="fixed">
     <parent link="ee_link" />
@@ -235,6 +241,12 @@
       </geometry>
       <material name="robodyno_dark" />
     </visual>
+    <collision>
+      <origin xyz="-0.010 0.092 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.018 0.048 0.012" />
+      </geometry>
+    </collision>
   </link>
   <joint name="gripper_right_joint" type="prismatic">
     <parent link="gripper_base_link" />
@@ -257,6 +269,12 @@
       </geometry>
       <material name="robodyno_dark" />
     </visual>
+    <collision>
+      <origin xyz="0.010 0.092 0" rpy="0 0 0" />
+      <geometry>
+        <box size="0.018 0.048 0.012" />
+      </geometry>
+    </collision>
   </link>
   <joint name="gripper_left_joint" type="prismatic">
     <parent link="gripper_base_link" />
