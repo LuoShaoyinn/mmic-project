@@ -25,7 +25,7 @@ import numpy as np
 DEFAULT_IDS = (0x10, 0x11, 0x12, 0x13, 0x14, 0x15)
 DEFAULT_CALIBRATION = Path.home() / "calibration.yaml"
 DEFAULT_URDF = Path(__file__).resolve().parents[3] / "assets" / "robodyno_arm" / "robodyno_arm.urdf"
-DEFAULT_HOME_Q = (0.0, 0.3, 1.3, 0.8, 1.57, 0.0)
+DEFAULT_HOME_Q = (0.314, -0.260, 1.995, 0.684, 1.571, 0.313)
 POS_STEPS = (0.002, 0.005, 0.01, 0.02, 0.04)  # meters
 
 
@@ -218,10 +218,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CALIBRATION, help="Calibration YAML path")
     parser.add_argument("--urdf", type=Path, default=DEFAULT_URDF, help="Path to robodyno_arm.urdf")
     parser.add_argument("--speed", type=float, default=0.25, help="Max joint speed in rad/s for home move (default: 0.25)")
-    parser.add_argument("--current-limit", type=float, default=3.5, help="Motor current limit in A (default: 3.5)")
-    parser.add_argument("--damping-current", type=float, default=1.5, help="Damping mode current cap in A (default: 1.5)")
+    parser.add_argument("--current-limit", type=float, default=6.0, help="Motor current limit in A (default: 6.0)")
+    parser.add_argument("--stop-current", type=float, default=6.0, help="Safety stop/damping current limit in A (default: 6.0, holds against gravity)")
     parser.add_argument("--bandwidth", type=float, default=15.0, help="Position filter bandwidth in Hz (default: 15.0)")
-    parser.add_argument("--max-jump", type=float, default=0.35, help="Max allowed joint angle jump in rad before damping (default: 0.35)")
+    parser.add_argument("--max-jump", type=float, default=0.35, help="Max allowed joint angle jump in rad before safety stop (default: 0.35)")
     parser.add_argument("--go-home", action="store_true", help="Softly move to normal workspace home pose on startup.")
     parser.add_argument("--timeout", type=float, default=0.15, help="CAN feedback timeout in seconds (default: 0.15)")
     return parser.parse_args()
@@ -336,8 +336,8 @@ def _soft_move_q(
             step_jump = float(np.max(np.abs(q_meas - q_prev_meas)))
             if step_jump > args.max_jump:
                 j_idx = int(np.argmax(np.abs(q_meas - q_prev_meas)))
-                _enter_damping(motors, args.damping_current)
-                return False, f"SAFETY DAMPING: j{j_idx+1} jumped {step_jump:.3f} rad (> {args.max_jump:.3f})"
+                _enter_damping(motors, args.stop_current)
+                return False, f"SAFETY STOP: j{j_idx+1} jumped {step_jump:.3f} rad (> {args.max_jump:.3f})"
             q_prev_meas = q_meas
     return True, "Reached target pose."
 
@@ -388,7 +388,7 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 mode = "DAMPING"
                 status_msg = msg
         else:
-            _enter_damping(motors, args.damping_current)
+            _enter_damping(motors, args.stop_current)
 
         while True:
             abs_now = _read_abs_all(motors, args.timeout)
@@ -397,9 +397,9 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 meas_jump = float(np.max(np.abs(q_meas - q_prev_meas)))
                 if mode == "POSITION" and meas_jump > args.max_jump:
                     j_idx = int(np.argmax(np.abs(q_meas - q_prev_meas)))
-                    _enter_damping(motors, args.damping_current)
+                    _enter_damping(motors, args.stop_current)
                     mode = "DAMPING"
-                    status_msg = f"SAFETY DAMPING: j{j_idx+1} jump {meas_jump:.3f} rad (> {args.max_jump:.3f})"
+                    status_msg = f"SAFETY STOP: j{j_idx+1} jump {meas_jump:.3f} rad (> {args.max_jump:.3f})"
                 q_prev_meas = q_meas.copy()
 
             T_cur, _ = kin.fk_and_jacobian(q_meas)
@@ -444,9 +444,9 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
             elif ch == ord("]"):
                 step_idx = min(len(POS_STEPS) - 1, step_idx + 1)
             elif ch == ord("x"):
-                _enter_damping(motors, args.damping_current)
+                _enter_damping(motors, args.stop_current)
                 mode = "DAMPING"
-                status_msg = "Entered DAMPING mode (vel=0.0, low current)."
+                status_msg = f"Entered SAFETY HOLD/DAMPING (vel=0.0, current={args.stop_current:.1f} A)."
             elif ch == ord("e"):
                 q_cmd = q_meas.copy()
                 T_target, _ = kin.fk_and_jacobian(q_cmd)
@@ -502,14 +502,22 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                     T_try[:3, :3] = _rot_axis_angle(np.array([1.0, 0.0, 0.0]), -rot_step) @ T_try[:3, :3]
 
                 q_sol, ok, pos_err, rot_err = kin.solve_ik_step(q_cmd, T_try)
-                jump_cmd = float(np.max(np.abs(q_sol - q_cmd)))
-                jump_meas = float(np.max(np.abs(q_sol - q_meas)))
-                if jump_cmd > args.max_jump or jump_meas > args.max_jump:
-                    _enter_damping(motors, args.damping_current)
+                dq_cmd = np.abs(q_sol - q_cmd)
+                dq_meas = np.abs(q_sol - q_meas)
+                j_cmd = int(np.argmax(dq_cmd))
+                j_meas = int(np.argmax(dq_meas))
+                jump_cmd = float(dq_cmd[j_cmd])
+                jump_meas = float(dq_meas[j_meas])
+                if jump_cmd > args.max_jump:
+                    _enter_damping(motors, args.stop_current)
                     mode = "DAMPING"
                     status_msg = (
-                        f"SAFETY DAMPING: IK jump cmd={jump_cmd:.3f} meas={jump_meas:.3f} rad "
-                        f"(> {args.max_jump:.3f})"
+                        f"SAFETY STOP: IK jump j{j_cmd+1}={jump_cmd:.3f} rad (> {args.max_jump:.3f})"
+                    )
+                    continue
+                if jump_meas > args.max_jump * 1.5:
+                    status_msg = (
+                        f"Step rejected (tracking lag j{j_meas+1}={jump_meas:.3f} rad); wait for arm to catch up."
                     )
                     continue
                 if not ok:
@@ -521,11 +529,11 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 abs_cmd = _q_to_abs(q_cmd, zero_abs, dirs)
                 for i, m in enumerate(motors):
                     m.set_abs_pos(float(abs_cmd[i]))
-                status_msg = f"OK (pos_err={pos_err*1000:.2f} mm, max_dq={jump_cmd:.4f} rad)"
+                status_msg = f"OK (pos_err={pos_err*1000:.2f} mm, max_dq={jump_cmd:.4f} rad, lag={jump_meas:.3f})"
     except KeyboardInterrupt:
-        _enter_damping(motors, args.damping_current)
+        _enter_damping(motors, args.stop_current)
     finally:
-        _enter_damping(motors, args.damping_current)
+        _enter_damping(motors, args.stop_current)
         try:
             can.disconnect()
         except Exception:
