@@ -2,6 +2,7 @@
 """Isolated CLI script to softly load Robodyno arm joints to calibrated zero abs_pos.
 
 Moves slowly (minimal speed) with a moderate current/torque limit using a smooth cosine ramp.
+On Ctrl-C, freezes at the current abs_pos WITHOUT restoring full current/velocity limits.
 Reads zero_abs_pos (and joint_ids) from ~/calibration.yaml by default.
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Sequence
 
@@ -72,6 +74,17 @@ def _parse_args() -> argparse.Namespace:
         help="CAN feedback timeout in seconds (default: 0.2)",
     )
     parser.add_argument(
+        "--max-delta",
+        type=float,
+        default=3.2,
+        help="Abort before enabling if any joint |delta| exceeds this in rad (default: 3.2; use --force to override)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow moves larger than --max-delta.",
+    )
+    parser.add_argument(
         "--keep-limits",
         action="store_true",
         help="Keep the temporary current/velocity limits after reaching zero.",
@@ -92,6 +105,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--rate must be > 0")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError("--timeout must be > 0")
+    if not math.isfinite(args.max_delta) or args.max_delta <= 0:
+        raise ValueError("--max-delta must be > 0")
 
 
 def _load_calibration(path: Path) -> tuple[list[int], list[float], list[int]]:
@@ -159,6 +174,8 @@ def soft_load_zero(
     bandwidth: float,
     rate_hz: float,
     read_timeout_s: float,
+    max_delta_rad: float,
+    force: bool,
     keep_limits: bool,
 ) -> int:
     from robodyno.components.can_bus.motor import Motor
@@ -168,6 +185,7 @@ def soft_load_zero(
     motors = [Motor(can, mid) for mid in joint_ids]
     saved_ilim: list[float | None] = [None] * len(motors)
     saved_vlim: list[float | None] = [None] * len(motors)
+    completed = False
 
     try:
         start_pos = _read_abs_positions(motors, joint_ids, read_timeout_s)
@@ -178,7 +196,16 @@ def soft_load_zero(
 
         print("Start abs_pos:  [" + ", ".join(f"{p:+.4f}" for p in start_pos) + "] rad")
         print("Target abs_pos: [" + ", ".join(f"{p:+.4f}" for p in targets) + "] rad")
+        print("Delta:          [" + ", ".join(f"{d:+.4f}" for d in deltas) + "] rad")
         print(f"Max delta: {max_delta:.4f} rad | speed <= {speed:.3f} rad/s | duration: {duration_s:.2f} s")
+
+        if max_delta > max_delta_rad and not force:
+            print(
+                f"Aborting: max |delta| ({max_delta:.3f} rad) exceeds --max-delta ({max_delta_rad:.3f} rad). "
+                "Check ~/calibration.yaml (or pass --force to override).",
+                file=sys.stderr,
+            )
+            return 2
 
         for i, m in enumerate(motors):
             if current_limit > 0:
@@ -212,9 +239,26 @@ def soft_load_zero(
         errors = [t - p for t, p in zip(targets, final_pos)]
         print("Final abs_pos:  [" + ", ".join(f"{p:+.4f}" for p in final_pos) + "] rad")
         print("Residual error: [" + ", ".join(f"{e:+.4f}" for e in errors) + "] rad")
+        completed = True
         return 0
+    except KeyboardInterrupt:
+        print(
+            "\nInterrupted! Freezing at current abs_pos and keeping low current/speed limits "
+            "(run save_unload.py to release).",
+            file=sys.stderr,
+        )
+        for m in motors:
+            try:
+                cur = m.get_abs_pos(timeout=0.1)
+                if cur is not None and math.isfinite(cur):
+                    m.set_abs_pos(float(cur))
+            except Exception:
+                pass
+        return 130
     finally:
-        if not keep_limits:
+        # Only restore full current/velocity limits after a normal completed move.
+        # Restoring them on Ctrl-C / abort would let the motor snap to a pending target.
+        if completed and not keep_limits:
             for i, m in enumerate(motors):
                 if saved_ilim[i] is not None:
                     try:
@@ -248,6 +292,8 @@ def main() -> int:
         bandwidth=args.bandwidth,
         rate_hz=args.rate,
         read_timeout_s=args.timeout,
+        max_delta_rad=args.max_delta,
+        force=args.force,
         keep_limits=args.keep_limits,
     )
 
