@@ -28,8 +28,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.1,
-        help="Disable once all |torque| <= threshold in Nm (default: 0.1)",
+        default=0.02,
+        help="Disable once all |torque| <= threshold in Nm (default: 0.02)",
     )
     parser.add_argument("--rate", type=float, default=50.0, help="Control loop rate in Hz (default: 50.0)")
     parser.add_argument(

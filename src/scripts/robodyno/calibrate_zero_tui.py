@@ -56,35 +56,49 @@ def _read_abs_positions(motors) -> list[float]:
     return abs_positions
 
 
-def _load_calibration_yaml(path: Path, joint_ids: Sequence[int]) -> list[float]:
+def _load_calibration_yaml(path: Path, joint_ids: Sequence[int]) -> tuple[list[float], list[int]]:
     offsets = [0.0] * len(joint_ids)
+    dirs = [1] * len(joint_ids)
     if not path.exists():
-        return offsets
+        return offsets, dirs
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return offsets
+        return offsets, dirs
 
-    in_zero = False
-    parsed: list[float] = []
+    section: str | None = None
+    parsed_zero: list[float] = []
+    parsed_dirs: list[int] = []
     for raw in lines:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("zero_abs_pos:"):
-            in_zero = True
+            section = "zero"
             continue
-        if in_zero:
-            if line.startswith("-"):
-                try:
-                    parsed.append(float(line[1:].strip()))
-                except ValueError:
-                    pass
-            else:
-                in_zero = False
-    if len(parsed) == len(joint_ids):
-        return parsed
-    return offsets
+        if line.startswith("joint_dirs:"):
+            section = "dirs"
+            continue
+        if not line.startswith("-"):
+            section = None
+            continue
+        val_str = line[1:].strip()
+        if section == "zero":
+            try:
+                parsed_zero.append(float(val_str))
+            except ValueError:
+                pass
+        elif section == "dirs":
+            try:
+                v = int(float(val_str))
+                parsed_dirs.append(-1 if v < 0 else 1)
+            except ValueError:
+                pass
+    if len(parsed_zero) == len(joint_ids):
+        offsets = parsed_zero
+    if len(parsed_dirs) == len(joint_ids):
+        dirs = parsed_dirs
+    return offsets, dirs
 
 
 def _save_calibration_yaml(
@@ -92,6 +106,7 @@ def _save_calibration_yaml(
     can_channel: str | None,
     joint_ids: Sequence[int],
     offsets: Sequence[float],
+    dirs: Sequence[int],
 ) -> None:
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,6 +118,8 @@ def _save_calibration_yaml(
         *[f"  - {hex(mid)}" for mid in joint_ids],
         "zero_abs_pos:",
         *[f"  - {val:.6f}" for val in offsets],
+        "joint_dirs:",
+        *[f"  - {1 if d >= 0 else -1}" for d in dirs],
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -130,7 +147,7 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
     enabled = False
     selected = 0
     step_idx = 2  # 0.05 rad
-    offsets = _load_calibration_yaml(out_path, joint_ids)
+    offsets, dirs = _load_calibration_yaml(out_path, joint_ids)
     status_msg = f"Connected (DISABLED). Output: {out_path}"
     targets = _read_abs_positions(motors)
 
@@ -153,11 +170,13 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
 
             for i, mid in enumerate(joint_ids):
                 apos = abs_positions[i]
-                cal = apos - offsets[i] if math.isfinite(apos) else math.nan
+                d = 1 if dirs[i] >= 0 else -1
+                cal = d * (apos - offsets[i]) if math.isfinite(apos) else math.nan
                 abs_str = f"abs={apos:+8.4f}" if math.isfinite(apos) else "abs= TIMEOUT"
                 cal_str = f"cal={cal:+8.4f} ({math.degrees(cal):+7.2f} deg)" if math.isfinite(cal) else "cal=   N/A"
                 off_str = f"off={offsets[i]:+8.4f}"
-                line = f"{'>' if i == selected else ' '} j{i+1} ({hex(mid)}): {abs_str} | {cal_str} | {off_str}"
+                dir_str = f"dir={'+1' if d > 0 else '-1'}"
+                line = f"{'>' if i == selected else ' '} j{i+1} ({hex(mid)}): {abs_str} | {cal_str} | {off_str} | {dir_str}"
                 attr = curses.A_REVERSE if i == selected else curses.A_NORMAL
                 if 3 + i < h - 5:
                     stdscr.addnstr(3 + i, 0, line, w - 1, attr)
@@ -166,8 +185,9 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
             controls = [
                 "Controls:",
                 "  Up/Down (w/s) : select joint     Left/Right (a/d) : jog -/+ step (abs_pos)",
-                "  [ / ]         : step size        e / x              : enable / disable all",
-                "  z / Z         : save zero -> YAML (selected / ALL)    c: clear errors   q: quit",
+                "  [ / ]         : step size        f                : flip direction (+1/-1)",
+                "  e / x         : enable / disable all               c: clear errors",
+                "  z / Z         : save zero+dirs -> YAML (sel/ALL)   S: save YAML   q: quit",
             ]
             for offset, text in enumerate(controls):
                 if help_row + offset < h - 2:
@@ -222,16 +242,25 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 targets[selected] = new_target
                 motors[selected].set_abs_pos(new_target)
                 status_msg = f"j{selected+1} ({hex(joint_ids[selected])}) abs_pos -> {new_target:+.4f} rad"
+            elif ch in (ord("f"), ord("F")):
+                dirs[selected] = -1 if dirs[selected] >= 0 else 1
+                status_msg = (
+                    f"j{selected+1} ({hex(joint_ids[selected])}) dir -> {'+1' if dirs[selected] > 0 else '-1'} "
+                    "(press 'S' or 'z'/'Z' to save)."
+                )
+            elif ch == ord("S"):
+                _save_calibration_yaml(out_path, args.channel, joint_ids, offsets, dirs)
+                status_msg = f"Saved offsets & directions to {out_path}"
             elif ch == ord("z"):
                 mid = joint_ids[selected]
                 cur = _read_abs_positions([motors[selected]])[0]
                 if not math.isfinite(cur):
                     status_msg = f"Failed to read abs_pos for j{selected+1} ({hex(mid)})."
                     continue
-                if _confirm(stdscr, f"Save j{selected+1} ({hex(mid)}) abs_pos={cur:+.4f} as 0 to {out_path}?"):
+                if _confirm(stdscr, f"Save j{selected+1} ({hex(mid)}) abs_pos={cur:+.4f}, dir={dirs[selected]:+d} to {out_path}?"):
                     offsets[selected] = cur
-                    _save_calibration_yaml(out_path, args.channel, joint_ids, offsets)
-                    status_msg = f"Saved j{selected+1} ({hex(mid)}) offset={cur:+.4f} to {out_path}"
+                    _save_calibration_yaml(out_path, args.channel, joint_ids, offsets, dirs)
+                    status_msg = f"Saved j{selected+1} ({hex(mid)}) offset={cur:+.4f}, dir={dirs[selected]:+d} to {out_path}"
                 else:
                     status_msg = "Zero save cancelled."
             elif ch == ord("Z"):
@@ -239,10 +268,10 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 if any(not math.isfinite(v) for v in cur):
                     status_msg = "Failed to read abs_pos from all joints."
                     continue
-                if _confirm(stdscr, f"Save ALL joints current abs_pos as 0 to {out_path}?"):
+                if _confirm(stdscr, f"Save ALL joints current abs_pos + dirs to {out_path}?"):
                     offsets = cur
-                    _save_calibration_yaml(out_path, args.channel, joint_ids, offsets)
-                    status_msg = f"Saved ALL {len(joint_ids)} offsets to {out_path}"
+                    _save_calibration_yaml(out_path, args.channel, joint_ids, offsets, dirs)
+                    status_msg = f"Saved ALL {len(joint_ids)} offsets & dirs to {out_path}"
                 else:
                     status_msg = "Zero save cancelled."
     finally:
