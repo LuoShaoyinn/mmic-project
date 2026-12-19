@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 DEFAULT_IDS = (0x10, 0x11, 0x12, 0x13, 0x14, 0x15)
+DEFAULT_GRIPPER_ID = 0x1A
 DEFAULT_CALIBRATION = Path.home() / "calibration.yaml"
 DEFAULT_URDF = Path(__file__).resolve().parents[3] / "assets" / "robodyno_arm" / "robodyno_arm.urdf"
 DEFAULT_HOME_Q = (0.314, -0.260, 1.995, 0.684, 1.571, 0.313)
@@ -222,6 +223,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--stop-current", type=float, default=6.0, help="Safety stop/damping current limit in A (default: 6.0, holds against gravity)")
     parser.add_argument("--bandwidth", type=float, default=15.0, help="Position filter bandwidth in Hz (default: 15.0)")
     parser.add_argument("--max-jump", type=float, default=0.35, help="Max allowed joint angle jump in rad before safety stop (default: 0.35)")
+    parser.add_argument("--gripper-id", type=lambda x: int(x, 0), default=DEFAULT_GRIPPER_ID, help="Gripper CAN ID (default: 0x1a)")
+    parser.add_argument("--no-gripper", action="store_true", help="Disable gripper control even if connected.")
+    parser.add_argument("--gripper-step", type=float, default=15.0, help="Gripper jog step in motor rad (default: 15.0)")
+    parser.add_argument("--gripper-current", type=float, default=2.0, help="Gripper current limit in A (default: 2.0)")
+    parser.add_argument("--gripper-bandwidth", type=float, default=10.0, help="Gripper position filter bandwidth in Hz (default: 10.0)")
     parser.add_argument("--go-home", action="store_true", help="Softly move to normal workspace home pose on startup.")
     parser.add_argument("--timeout", type=float, default=0.15, help="CAN feedback timeout in seconds (default: 0.15)")
     return parser.parse_args()
@@ -285,12 +291,18 @@ def _read_abs_all(motors: Sequence, timeout: float) -> np.ndarray | None:
     return np.array(vals, dtype=np.float64)
 
 
-def _enter_damping(motors: Sequence, damping_current: float) -> None:
+def _enter_damping(motors: Sequence, damping_current: float, gripper=None) -> None:
     for m in motors:
         try:
             m.velocity_mode()
             m.set_current_limit(damping_current)
             m.set_vel(0.0)
+        except Exception:
+            pass
+    if gripper is not None:
+        try:
+            gripper.velocity_mode()
+            gripper.set_vel(0.0)
         except Exception:
             pass
 
@@ -358,9 +370,26 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
     can = CanBus(args.channel) if args.channel is not None else CanBus()
     motors = [Motor(can, mid) for mid in joint_ids]
 
+    gripper = None
+    gripper_pos = 0.0
+    gripper_cmd = 0.0
+    gripper_enabled = False
+    if not args.no_gripper:
+        try:
+            g = Motor(can, args.gripper_id)
+            gp = g.get_abs_pos(timeout=0.15)
+            if gp is not None and math.isfinite(gp):
+                gripper = g
+                gripper_pos = float(gp)
+                gripper_cmd = float(gp)
+        except Exception:
+            gripper = None
+
     mode = "DAMPING"
     step_idx = 2  # 0.01 m
     status_msg = "Connected in DAMPING mode. Press 'e' to enable or 'h' to go to home TCP pose."
+    if gripper is not None:
+        status_msg += f" Gripper {hex(args.gripper_id)} detected."
 
     try:
         abs_init = _read_abs_all(motors, args.timeout)
@@ -421,15 +450,28 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
             stdscr.addnstr(6, 0, "q_meas (rad): [" + ", ".join(f"{v:+.3f}" for v in q_meas) + "]", w - 1)
             stdscr.addnstr(7, 0, "q_cmd  (rad): [" + ", ".join(f"{v:+.3f}" for v in q_cmd) + "]", w - 1)
 
+            if gripper is not None:
+                gp = gripper.get_abs_pos(timeout=0.05)
+                if gp is not None and math.isfinite(gp):
+                    gripper_pos = float(gp)
+                g_line = (
+                    f"Gripper ({hex(args.gripper_id)}): abs={gripper_pos:+7.2f}  cmd={gripper_cmd:+7.2f}  "
+                    f"({'ON' if gripper_enabled else 'STOP'})"
+                )
+            else:
+                g_line = f"Gripper ({hex(args.gripper_id)}): not connected"
+            stdscr.addnstr(8, 0, g_line, w - 1)
+
             help_lines = [
                 "Controls:",
                 "  w/s : +X/-X    a/d : +Y/-Y    r/f : +Z/-Z",
                 "  i/k (Up/Dn) : pitch +/-   j/l (Lt/Rt) : yaw +/-   u/o : roll +/-",
-                "  [/] : step size   h : soft go home   e : enable   x : DAMPING   q : quit",
+                "  z/c : gripper -/+ step    [/] : TCP step size   h : go home",
+                "  e : enable   x : DAMPING/STOP   q : quit",
             ]
             for idx, text in enumerate(help_lines):
-                if 9 + idx < h - 2:
-                    stdscr.addnstr(9 + idx, 0, text, w - 1)
+                if 10 + idx < h - 2:
+                    stdscr.addnstr(10 + idx, 0, text, w - 1)
 
             stdscr.addnstr(h - 1, 0, f"Status: {status_msg}", w - 1, curses.A_BOLD)
             stdscr.refresh()
@@ -444,15 +486,38 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
             elif ch == ord("]"):
                 step_idx = min(len(POS_STEPS) - 1, step_idx + 1)
             elif ch == ord("x"):
-                _enter_damping(motors, args.stop_current)
+                _enter_damping(motors, args.stop_current, gripper=gripper)
+                gripper_enabled = False
                 mode = "DAMPING"
                 status_msg = f"Entered SAFETY HOLD/DAMPING (vel=0.0, current={args.stop_current:.1f} A)."
             elif ch == ord("e"):
                 q_cmd = q_meas.copy()
                 T_target, _ = kin.fk_and_jacobian(q_cmd)
                 _enable_position_hold(motors, q_cmd, zero_abs, dirs, args)
+                if gripper is not None:
+                    gripper.set_current_limit(args.gripper_current)
+                    gripper.position_filter_mode(args.gripper_bandwidth)
+                    gripper_cmd = gripper_pos
+                    gripper.set_abs_pos(gripper_cmd)
+                    gripper.enable()
+                    gripper_enabled = True
                 mode = "POSITION"
-                status_msg = "ENABLED (holding current TCP pose)."
+                status_msg = "ENABLED (holding current TCP pose" + (" + gripper)." if gripper else ").")
+            elif ch in (ord("z"), ord("c")):
+                if gripper is None:
+                    status_msg = f"Gripper {hex(args.gripper_id)} not connected."
+                    continue
+                if not gripper_enabled:
+                    gripper.set_current_limit(args.gripper_current)
+                    gripper.position_filter_mode(args.gripper_bandwidth)
+                    gripper_cmd = gripper_pos
+                    gripper.set_abs_pos(gripper_cmd)
+                    gripper.enable()
+                    gripper_enabled = True
+                delta_g = -args.gripper_step if ch == ord("z") else args.gripper_step
+                gripper_cmd += delta_g
+                gripper.set_abs_pos(gripper_cmd)
+                status_msg = f"Gripper ({hex(args.gripper_id)}) -> {gripper_cmd:+.2f} rad (delta={delta_g:+.1f})"
             elif ch == ord("h"):
                 q_home = np.array(DEFAULT_HOME_Q, dtype=np.float64)
                 _enable_position_hold(motors, q_meas, zero_abs, dirs, args)
@@ -531,9 +596,9 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                     m.set_abs_pos(float(abs_cmd[i]))
                 status_msg = f"OK (pos_err={pos_err*1000:.2f} mm, max_dq={jump_cmd:.4f} rad, lag={jump_meas:.3f})"
     except KeyboardInterrupt:
-        _enter_damping(motors, args.stop_current)
+        _enter_damping(motors, args.stop_current, gripper=gripper)
     finally:
-        _enter_damping(motors, args.stop_current)
+        _enter_damping(motors, args.stop_current, gripper=gripper)
         try:
             can.disconnect()
         except Exception:
