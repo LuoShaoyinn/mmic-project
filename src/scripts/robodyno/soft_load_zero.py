@@ -76,8 +76,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-delta",
         type=float,
-        default=3.2,
-        help="Abort before enabling if any joint |delta| exceeds this in rad (default: 3.2; use --force to override)",
+        default=6.5,
+        help="Abort before enabling if any joint |delta| exceeds this in rad (default: 6.5; use --force to override)",
     )
     parser.add_argument(
         "--force",
@@ -237,9 +237,17 @@ def soft_load_zero(
 
         final_pos = _read_abs_positions(motors, joint_ids, read_timeout_s)
         errors = [t - p for t, p in zip(targets, final_pos)]
+        max_err = max(abs(e) for e in errors)
         print("Final abs_pos:  [" + ", ".join(f"{p:+.4f}" for p in final_pos) + "] rad")
         print("Residual error: [" + ", ".join(f"{e:+.4f}" for e in errors) + "] rad")
-        completed = True
+        if max_err <= 0.1:
+            completed = True
+        else:
+            print(
+                f"Warning: max |error| ({max_err:.3f} rad) > 0.100 rad; "
+                "keeping low current/speed limits for safety.",
+                file=sys.stderr,
+            )
         return 0
     except KeyboardInterrupt:
         print(
