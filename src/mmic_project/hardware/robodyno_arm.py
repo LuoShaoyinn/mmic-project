@@ -34,6 +34,9 @@ DEFAULT_JOINT_LIMITS: tuple[tuple[float, float], ...] = (
     (-6.28318, 6.28318),
 )
 DEFAULT_INITIAL_POSITION: tuple[float, ...] = (0.0, 0.0, 1.57, 0.0, 1.57, 0.0)
+MAX_STABLE_ARM_RATE_HZ: float = 600.0
+DEFAULT_ARM_FEEDBACK_RATE_HZ: float = 500.0
+DEFAULT_GRIPPER_FEEDBACK_RATE_HZ: float = 50.0
 
 CONTROL_MODES = ("position", "position_filter", "position_track", "velocity", "torque")
 ACTION_MODES = ("position", "delta_position", "velocity", "torque")
@@ -136,7 +139,7 @@ class RobodynoArmConfig:
     control_mode: str = "position_filter"
     action_mode: str = "position"
     rate_hz: float = 50.0
-    feedback_rate_hz: float | None = None
+    feedback_rate_hz: float = DEFAULT_ARM_FEEDBACK_RATE_HZ
     continuous_feedback: bool = True
     missing_frame_threshold: int = 5
     damping_current_limit: float = 6.0
@@ -189,8 +192,7 @@ class RobodynoArmConfig:
             raise ValueError(f"action_mode={self.action_mode!r} requires a position control_mode")
 
         _validate_positive_finite(self.rate_hz, "rate_hz")
-        if self.feedback_rate_hz is not None:
-            _validate_positive_finite(self.feedback_rate_hz, "feedback_rate_hz")
+        _validate_positive_finite(self.feedback_rate_hz, "feedback_rate_hz")
         if (
             isinstance(self.missing_frame_threshold, bool)
             or not isinstance(self.missing_frame_threshold, int)
@@ -332,7 +334,8 @@ class RobodynoArmController:
             self._sequence = 0
             self._reset_feedback_state()
             try:
-                self._configure_control_mode()
+                if not self.config.read_only:
+                    self._configure_control_mode()
                 self._anchor_abs_offset()
                 if self.config.continuous_feedback:
                     self._start_feedback_thread()

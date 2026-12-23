@@ -22,12 +22,21 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from mmic_project.hardware import (
+    DEFAULT_ARM_FEEDBACK_RATE_HZ,
+    DEFAULT_GRIPPER_FEEDBACK_RATE_HZ,
+    RobodynoArmConfig,
+    RobodynoArmController,
+    RobodynoIOError,
+)
+
 DEFAULT_IDS = (0x10, 0x11, 0x12, 0x13, 0x14, 0x15)
 DEFAULT_GRIPPER_ID = 0x1A
 DEFAULT_CALIBRATION = Path.home() / "calibration.yaml"
 DEFAULT_URDF = Path(__file__).resolve().parents[3] / "assets" / "robodyno_arm" / "robodyno_arm.urdf"
 DEFAULT_HOME_Q = (0.314, -0.260, 1.995, 0.684, 1.571, 0.313)
 POS_STEPS = (0.002, 0.005, 0.01, 0.02, 0.04)  # meters
+_WIDE_LIMITS = (-4.0 * math.pi, 4.0 * math.pi)
 
 
 @dataclass
@@ -222,6 +231,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--current-limit", type=float, default=6.0, help="Motor current limit in A (default: 6.0)")
     parser.add_argument("--stop-current", type=float, default=6.0, help="Safety stop/damping current limit in A (default: 6.0, holds against gravity)")
     parser.add_argument("--bandwidth", type=float, default=15.0, help="Position filter bandwidth in Hz (default: 15.0)")
+    parser.add_argument(
+        "--feedback-rate",
+        type=float,
+        default=DEFAULT_ARM_FEEDBACK_RATE_HZ,
+        help=f"Background arm CAN feedback rate in Hz (default: {DEFAULT_ARM_FEEDBACK_RATE_HZ:.0f})",
+    )
     parser.add_argument("--max-jump", type=float, default=0.35, help="Max allowed joint angle jump in rad before safety stop (default: 0.35)")
     parser.add_argument("--gripper-id", type=lambda x: int(x, 0), default=DEFAULT_GRIPPER_ID, help="Gripper CAN ID (default: 0x1a)")
     parser.add_argument("--no-gripper", action="store_true", help="Disable gripper control even if connected.")
@@ -281,24 +296,20 @@ def _q_to_abs(q: np.ndarray, zero_abs: np.ndarray, dirs: np.ndarray) -> np.ndarr
     return zero_abs + dirs * q
 
 
-def _read_abs_all(motors: Sequence, timeout: float) -> np.ndarray | None:
-    vals: list[float] = []
-    for m in motors:
-        p = m.get_abs_pos(timeout=timeout)
-        if p is None or not math.isfinite(p):
-            return None
-        vals.append(float(p))
-    return np.array(vals, dtype=np.float64)
+def _read_abs_all(ctrl: RobodynoArmController) -> np.ndarray | None:
+    try:
+        obs = ctrl.read_observation()
+        return obs.joint_position.copy()
+    except RobodynoIOError:
+        return None
 
 
-def _enter_damping(motors: Sequence, damping_current: float, gripper=None) -> None:
-    for m in motors:
-        try:
-            m.velocity_mode()
-            m.set_current_limit(damping_current)
-            m.set_vel(0.0)
-        except Exception:
-            pass
+def _enter_damping(ctrl: RobodynoArmController, damping_current: float, gripper=None) -> None:
+    del damping_current  # configured on controller.config.damping_current_limit
+    try:
+        ctrl.enter_damping()
+    except Exception:
+        pass
     if gripper is not None:
         try:
             gripper.velocity_mode()
@@ -307,18 +318,24 @@ def _enter_damping(motors: Sequence, damping_current: float, gripper=None) -> No
             pass
 
 
-def _enable_position_hold(motors: Sequence, q_hold: np.ndarray, zero_abs: np.ndarray, dirs: np.ndarray, args: argparse.Namespace) -> None:
+def _enable_position_hold(
+    ctrl: RobodynoArmController,
+    q_hold: np.ndarray,
+    zero_abs: np.ndarray,
+    dirs: np.ndarray,
+    args: argparse.Namespace,
+) -> None:
     abs_hold = _q_to_abs(q_hold, zero_abs, dirs)
-    for i, m in enumerate(motors):
-        m.set_current_limit(args.current_limit)
-        m.set_vel_limit(max(args.speed * 2.0, 0.4))
-        m.position_filter_mode(args.bandwidth)
-        m.set_abs_pos(float(abs_hold[i]))
-        m.enable()
+    ctrl.clear_fault()
+    ctrl._configure_control_mode()
+    ctrl.set_current_limit(args.current_limit)
+    ctrl.set_vel_limit(max(args.speed * 2.0, 0.4))
+    ctrl.send_command(abs_hold)
+    ctrl.enable()
 
 
 def _soft_move_q(
-    motors: Sequence,
+    ctrl: RobodynoArmController,
     q_start: np.ndarray,
     q_goal: np.ndarray,
     zero_abs: np.ndarray,
@@ -339,24 +356,24 @@ def _soft_move_q(
         alpha = 0.5 * (1.0 - math.cos(math.pi * step / n_steps))
         q_cmd = q_start + alpha * deltas
         abs_cmd = _q_to_abs(q_cmd, zero_abs, dirs)
-        for i, m in enumerate(motors):
-            m.set_abs_pos(float(abs_cmd[i]))
+        try:
+            obs = ctrl.send_command(abs_cmd)
+        except RobodynoIOError as exc:
+            _enter_damping(ctrl, args.stop_current)
+            return False, f"SAFETY STOP: {exc}"
         time.sleep(dt)
-        abs_meas = _read_abs_all(motors, args.timeout)
-        if abs_meas is not None:
-            q_meas = _abs_to_q(abs_meas, zero_abs, dirs)
-            step_jump = float(np.max(np.abs(q_meas - q_prev_meas)))
-            if step_jump > args.max_jump:
-                j_idx = int(np.argmax(np.abs(q_meas - q_prev_meas)))
-                _enter_damping(motors, args.stop_current)
-                return False, f"SAFETY STOP: j{j_idx+1} jumped {step_jump:.3f} rad (> {args.max_jump:.3f})"
-            q_prev_meas = q_meas
+        q_meas = _abs_to_q(obs.joint_position, zero_abs, dirs)
+        step_jump = float(np.max(np.abs(q_meas - q_prev_meas)))
+        if step_jump > args.max_jump:
+            j_idx = int(np.argmax(np.abs(q_meas - q_prev_meas)))
+            _enter_damping(ctrl, args.stop_current)
+            return False, f"SAFETY STOP: j{j_idx+1} jumped {step_jump:.3f} rad (> {args.max_jump:.3f})"
+        q_prev_meas = q_meas
     return True, "Reached target pose."
 
 
 def _run_tui(stdscr, args: argparse.Namespace) -> None:
     from robodyno.components.can_bus.motor import Motor
-    from robodyno.interfaces import CanBus
 
     kin = SerialUrdfKinematics(args.urdf)
     joint_ids, zero_abs, dirs = _load_calibration(args.calibration)
@@ -367,14 +384,30 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
     stdscr.nodelay(True)
     stdscr.timeout(50)
 
-    can = CanBus(args.channel) if args.channel is not None else CanBus()
-    motors = [Motor(can, mid) for mid in joint_ids]
+    n = len(joint_ids)
+    cfg = RobodynoArmConfig(
+        joint_names=tuple(f"j{i + 1}" for i in range(n)),
+        joint_ids=tuple(joint_ids),
+        joint_limits=(_WIDE_LIMITS,) * n,
+        initial_position=(0.0,) * n,
+        can_channel=args.channel,
+        control_mode="position_filter",
+        filter_bandwidth_hz=args.bandwidth,
+        feedback_rate_hz=args.feedback_rate,
+        damping_current_limit=args.stop_current,
+        read_timeout_s=args.timeout,
+    )
+    ctrl = RobodynoArmController(cfg)
+    ctrl.open()
+    can = ctrl._can_bus
 
     gripper = None
     gripper_pos = 0.0
     gripper_cmd = 0.0
     gripper_enabled = False
-    if not args.no_gripper:
+    last_gripper_poll = 0.0
+    gripper_poll_dt = 1.0 / DEFAULT_GRIPPER_FEEDBACK_RATE_HZ
+    if not args.no_gripper and can is not None:
         try:
             g = Motor(can, args.gripper_id)
             gp = g.get_abs_pos(timeout=0.15)
@@ -387,12 +420,15 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
 
     mode = "DAMPING"
     step_idx = 2  # 0.01 m
-    status_msg = "Connected in DAMPING mode. Press 'e' to enable or 'h' to go to home TCP pose."
+    status_msg = (
+        f"Connected ({args.feedback_rate:.0f} Hz feedback) in DAMPING mode. "
+        "Press 'e' to enable or 'h' to go to home TCP pose."
+    )
     if gripper is not None:
         status_msg += f" Gripper {hex(args.gripper_id)} detected."
 
     try:
-        abs_init = _read_abs_all(motors, args.timeout)
+        abs_init = _read_abs_all(ctrl)
         if abs_init is None:
             raise RuntimeError("Failed to read initial abs_pos from all motors.")
         q_meas = _abs_to_q(abs_init, zero_abs, dirs)
@@ -402,11 +438,11 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
 
         if args.go_home:
             q_home = np.array(DEFAULT_HOME_Q, dtype=np.float64)
-            _enable_position_hold(motors, q_meas, zero_abs, dirs, args)
+            _enable_position_hold(ctrl, q_meas, zero_abs, dirs, args)
             mode = "POSITION"
-            ok, msg = _soft_move_q(motors, q_meas, q_home, zero_abs, dirs, args)
+            ok, msg = _soft_move_q(ctrl, q_meas, q_home, zero_abs, dirs, args)
             if ok:
-                abs_after = _read_abs_all(motors, args.timeout)
+                abs_after = _read_abs_all(ctrl)
                 if abs_after is not None:
                     q_meas = _abs_to_q(abs_after, zero_abs, dirs)
                     q_prev_meas = q_meas.copy()
@@ -417,16 +453,23 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 mode = "DAMPING"
                 status_msg = msg
         else:
-            _enter_damping(motors, args.stop_current)
+            _enter_damping(ctrl, args.stop_current)
 
         while True:
-            abs_now = _read_abs_all(motors, args.timeout)
+            if ctrl.watchdog_tripped and mode != "DAMPING":
+                _enter_damping(ctrl, args.stop_current, gripper=gripper)
+                gripper_enabled = False
+                mode = "DAMPING"
+                status_msg = ctrl.fault_reason or "WATCHDOG SAFETY STOP"
+
+            abs_now = _read_abs_all(ctrl)
             if abs_now is not None:
                 q_meas = _abs_to_q(abs_now, zero_abs, dirs)
                 meas_jump = float(np.max(np.abs(q_meas - q_prev_meas)))
                 if mode == "POSITION" and meas_jump > args.max_jump:
                     j_idx = int(np.argmax(np.abs(q_meas - q_prev_meas)))
-                    _enter_damping(motors, args.stop_current)
+                    _enter_damping(ctrl, args.stop_current, gripper=gripper)
+                    gripper_enabled = False
                     mode = "DAMPING"
                     status_msg = f"SAFETY STOP: j{j_idx+1} jump {meas_jump:.3f} rad (> {args.max_jump:.3f})"
                 q_prev_meas = q_meas.copy()
@@ -441,7 +484,7 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
             h, w = stdscr.getmaxyx()
             stdscr.addnstr(
                 0, 0,
-                f"Robodyno TCP Teleop | Mode: {mode} | Step: {pos_step*1000:.0f} mm / {math.degrees(rot_step):.1f} deg | max_jump={args.max_jump:.2f} rad",
+                f"Robodyno TCP Teleop | Mode: {mode} | FB: {args.feedback_rate:.0f} Hz | Step: {pos_step*1000:.0f} mm / {math.degrees(rot_step):.1f} deg",
                 w - 1, curses.A_BOLD,
             )
             stdscr.addnstr(1, 0, "-" * min(92, w - 1), w - 1)
@@ -451,9 +494,12 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
             stdscr.addnstr(7, 0, "q_cmd  (rad): [" + ", ".join(f"{v:+.3f}" for v in q_cmd) + "]", w - 1)
 
             if gripper is not None:
-                gp = gripper.get_abs_pos(timeout=0.05)
-                if gp is not None and math.isfinite(gp):
-                    gripper_pos = float(gp)
+                now = time.monotonic()
+                if now - last_gripper_poll >= gripper_poll_dt:
+                    last_gripper_poll = now
+                    gp = gripper.get_abs_pos(timeout=0.05)
+                    if gp is not None and math.isfinite(gp):
+                        gripper_pos = float(gp)
                 g_line = (
                     f"Gripper ({hex(args.gripper_id)}): abs={gripper_pos:+7.2f}  cmd={gripper_cmd:+7.2f}  "
                     f"({'ON' if gripper_enabled else 'STOP'})"
@@ -486,14 +532,14 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
             elif ch == ord("]"):
                 step_idx = min(len(POS_STEPS) - 1, step_idx + 1)
             elif ch == ord("x"):
-                _enter_damping(motors, args.stop_current, gripper=gripper)
+                _enter_damping(ctrl, args.stop_current, gripper=gripper)
                 gripper_enabled = False
                 mode = "DAMPING"
                 status_msg = f"Entered SAFETY HOLD/DAMPING (vel=0.0, current={args.stop_current:.1f} A)."
             elif ch == ord("e"):
                 q_cmd = q_meas.copy()
                 T_target, _ = kin.fk_and_jacobian(q_cmd)
-                _enable_position_hold(motors, q_cmd, zero_abs, dirs, args)
+                _enable_position_hold(ctrl, q_cmd, zero_abs, dirs, args)
                 if gripper is not None:
                     gripper.set_current_limit(args.gripper_current)
                     gripper.position_filter_mode(args.gripper_bandwidth)
@@ -520,11 +566,11 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 status_msg = f"Gripper ({hex(args.gripper_id)}) -> {gripper_cmd:+.2f} rad (delta={delta_g:+.1f})"
             elif ch == ord("h"):
                 q_home = np.array(DEFAULT_HOME_Q, dtype=np.float64)
-                _enable_position_hold(motors, q_meas, zero_abs, dirs, args)
+                _enable_position_hold(ctrl, q_meas, zero_abs, dirs, args)
                 mode = "POSITION"
                 status_msg = "Moving softly to workspace home pose..."
                 stdscr.refresh()
-                ok, msg = _soft_move_q(motors, q_meas, q_home, zero_abs, dirs, args)
+                ok, msg = _soft_move_q(ctrl, q_meas, q_home, zero_abs, dirs, args)
                 if ok:
                     q_cmd = q_home.copy()
                     T_target, _ = kin.fk_and_jacobian(q_cmd)
@@ -574,7 +620,8 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 jump_cmd = float(dq_cmd[j_cmd])
                 jump_meas = float(dq_meas[j_meas])
                 if jump_cmd > args.max_jump:
-                    _enter_damping(motors, args.stop_current)
+                    _enter_damping(ctrl, args.stop_current, gripper=gripper)
+                    gripper_enabled = False
                     mode = "DAMPING"
                     status_msg = (
                         f"SAFETY STOP: IK jump j{j_cmd+1}={jump_cmd:.3f} rad (> {args.max_jump:.3f})"
@@ -592,17 +639,20 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 q_cmd = q_sol
                 T_target = T_try
                 abs_cmd = _q_to_abs(q_cmd, zero_abs, dirs)
-                for i, m in enumerate(motors):
-                    m.set_abs_pos(float(abs_cmd[i]))
+                try:
+                    ctrl.send_command(abs_cmd)
+                except RobodynoIOError as exc:
+                    _enter_damping(ctrl, args.stop_current, gripper=gripper)
+                    gripper_enabled = False
+                    mode = "DAMPING"
+                    status_msg = f"SAFETY STOP: {exc}"
+                    continue
                 status_msg = f"OK (pos_err={pos_err*1000:.2f} mm, max_dq={jump_cmd:.4f} rad, lag={jump_meas:.3f})"
     except KeyboardInterrupt:
-        _enter_damping(motors, args.stop_current, gripper=gripper)
+        _enter_damping(ctrl, args.stop_current, gripper=gripper)
     finally:
-        _enter_damping(motors, args.stop_current, gripper=gripper)
-        try:
-            can.disconnect()
-        except Exception:
-            pass
+        _enter_damping(ctrl, args.stop_current, gripper=gripper)
+        ctrl.close()
 
 
 def main() -> None:

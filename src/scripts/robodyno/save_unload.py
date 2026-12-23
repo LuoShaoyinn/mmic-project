@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Isolated CLI script to safely unload Robodyno arm in damping mode and disable motors.
+"""Safely unload Robodyno arm in damping mode and disable motors via RobodynoArmController.
 
+Uses 500 Hz continuous pipelined feedback + missing-frame watchdog.
 Uses velocity_mode() with target velocity 0.0 rad/s (hardware damping/braking)
 while smoothly ramping down each motor's current limit so the arm cannot drop or rotate fast.
 """
@@ -13,7 +14,15 @@ import sys
 import time
 from typing import Sequence
 
+from mmic_project.hardware import (
+    DEFAULT_ARM_FEEDBACK_RATE_HZ,
+    RobodynoArmConfig,
+    RobodynoArmController,
+    RobodynoIOError,
+)
+
 DEFAULT_IDS = (0x10, 0x11, 0x12, 0x13, 0x14, 0x15)
+_WIDE_LIMITS = (-4.0 * math.pi, 4.0 * math.pi)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -49,6 +58,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--rate", type=float, default=50.0, help="Control loop rate in Hz (default: 50.0)")
     parser.add_argument(
+        "--feedback-rate",
+        type=float,
+        default=DEFAULT_ARM_FEEDBACK_RATE_HZ,
+        help=f"Background CAN feedback rate in Hz (default: {DEFAULT_ARM_FEEDBACK_RATE_HZ:.0f})",
+    )
+    parser.add_argument(
         "--settle-timeout",
         type=float,
         default=1.5,
@@ -71,22 +86,12 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--vel-threshold must be >= 0")
     if not math.isfinite(args.rate) or args.rate <= 0:
         raise ValueError("--rate must be > 0")
+    if not math.isfinite(args.feedback_rate) or args.feedback_rate <= 0:
+        raise ValueError("--feedback-rate must be > 0")
     if not math.isfinite(args.settle_timeout) or args.settle_timeout < 0:
         raise ValueError("--settle-timeout must be >= 0")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError("--timeout must be > 0")
-
-
-def _read_feedback(motors: Sequence, joint_ids: Sequence[int], timeout: float) -> tuple[list[float], list[float]]:
-    vels: list[float] = []
-    torques: list[float] = []
-    for mid, motor in zip(joint_ids, motors):
-        fb = motor.get_feedback(timeout=timeout)
-        if fb is None or len(fb) != 3 or not math.isfinite(fb[1]) or not math.isfinite(fb[2]):
-            raise RuntimeError(f"Failed to read valid feedback from motor {hex(mid)}")
-        vels.append(float(fb[1]))
-        torques.append(float(fb[2]))
-    return vels, torques
 
 
 def _is_settled(vels: Sequence[float], torques: Sequence[float], vel_thr: float, torque_thr: float) -> bool:
@@ -105,25 +110,38 @@ def save_unload(
     torque_threshold: float,
     vel_threshold: float,
     rate_hz: float,
+    feedback_rate_hz: float,
     settle_timeout_s: float,
     read_timeout_s: float,
 ) -> int:
-    from robodyno.components.can_bus.motor import Motor
-    from robodyno.interfaces import CanBus
+    n = len(joint_ids)
+    cfg = RobodynoArmConfig(
+        joint_names=tuple(f"j{i + 1}" for i in range(n)),
+        joint_ids=tuple(joint_ids),
+        joint_limits=(_WIDE_LIMITS,) * n,
+        initial_position=(0.0,) * n,
+        can_channel=can_channel,
+        control_mode="velocity",
+        rate_hz=rate_hz,
+        feedback_rate_hz=feedback_rate_hz,
+        damping_current_limit=start_current,
+        read_timeout_s=read_timeout_s,
+    )
 
-    can = CanBus(can_channel) if can_channel is not None else CanBus()
-    motors = [Motor(can, mid) for mid in joint_ids]
-    saved_ilim: list[float | None] = [None] * len(motors)
+    ctrl = RobodynoArmController(cfg)
+    saved_ilim: list[float | None] = [None] * n
     disabled = False
 
     try:
-        vels, torques = _read_feedback(motors, joint_ids, read_timeout_s)
+        ctrl.open()
+        obs = ctrl.read_observation()
+        vels = obs.joint_velocity.tolist()
+        torques = obs.joint_torque.tolist()
         print(f"Initial vel:    {_fmt(vels, 'rad/s')}")
         print(f"Initial torque: {_fmt(torques, 'Nm')}")
 
         if _is_settled(vels, torques, vel_threshold, torque_threshold):
-            for motor in motors:
-                motor.disable()
+            ctrl.disable()
             disabled = True
             print(
                 f"Already settled (|vel| <= {vel_threshold:.3f} rad/s, "
@@ -133,7 +151,7 @@ def save_unload(
 
         # Enter hardware damping mode: velocity_mode with target velocity = 0.0 rad/s
         start_ilims: list[float] = []
-        for i, motor in enumerate(motors):
+        for i, motor in enumerate(ctrl._motors):
             try:
                 cur_lim = float(motor.get_current_limit(timeout=read_timeout_s))
                 saved_ilim[i] = cur_lim
@@ -145,46 +163,51 @@ def save_unload(
             motor.set_current_limit(i0)
             motor.set_vel(0.0)
 
-        print(f"Damping mode active (vel=0.0 rad/s). Ramping current limit {_fmt(start_ilims, 'A')} -> 0 A over {duration_s:.2f}s")
+        print(
+            f"Damping mode active (vel=0.0 rad/s, feedback={feedback_rate_hz:.0f} Hz). "
+            f"Ramping current limit {_fmt(start_ilims, 'A')} -> 0 A over {duration_s:.2f}s"
+        )
 
         if duration_s == 0:
-            for motor in motors:
+            for motor in ctrl._motors:
                 motor.set_vel(0.0)
                 motor.set_current_limit(0.0)
-            vels, torques = _read_feedback(motors, joint_ids, read_timeout_s)
+            obs = ctrl.read_observation()
+            vels, torques = obs.joint_velocity.tolist(), obs.joint_torque.tolist()
         else:
             n_steps = max(1, int(round(duration_s * rate_hz)))
             dt = duration_s / n_steps
             for step_idx in range(1, n_steps + 1):
                 alpha = 0.5 * (1.0 - math.cos(math.pi * step_idx / n_steps))
                 scale = 1.0 - alpha
-                for motor, i0 in zip(motors, start_ilims):
+                for motor, i0 in zip(ctrl._motors, start_ilims):
                     motor.set_vel(0.0)
                     motor.set_current_limit(max(0.0, i0 * scale))
-                vels, torques = _read_feedback(motors, joint_ids, read_timeout_s)
+                obs = ctrl.read_observation()
+                vels, torques = obs.joint_velocity.tolist(), obs.joint_torque.tolist()
                 if _is_settled(vels, torques, vel_threshold, torque_threshold):
                     break
                 if dt > 0:
                     time.sleep(dt)
 
         if not _is_settled(vels, torques, vel_threshold, torque_threshold) and settle_timeout_s > 0:
-            for motor in motors:
+            for motor in ctrl._motors:
                 motor.set_vel(0.0)
                 motor.set_current_limit(0.0)
             poll_dt = 1.0 / rate_hz
             deadline = time.monotonic() + settle_timeout_s
             while time.monotonic() < deadline:
                 time.sleep(min(poll_dt, max(0.0, deadline - time.monotonic())))
-                vels, torques = _read_feedback(motors, joint_ids, read_timeout_s)
+                obs = ctrl.read_observation()
+                vels, torques = obs.joint_velocity.tolist(), obs.joint_torque.tolist()
                 if _is_settled(vels, torques, vel_threshold, torque_threshold):
                     break
 
-        for motor in motors:
-            motor.disable()
+        ctrl.disable()
         disabled = True
 
         # Restore original current limits only after motors are disabled
-        for i, motor in enumerate(motors):
+        for i, motor in enumerate(ctrl._motors):
             if saved_ilim[i] is not None:
                 try:
                     motor.set_current_limit(saved_ilim[i])
@@ -202,9 +225,12 @@ def save_unload(
         else:
             print("Settled in damping mode; motors disabled safely.")
         return 0
+    except RobodynoIOError as exc:
+        print(f"\nSafety/IO fault: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\nInterrupted! Keeping motors damped (vel=0.0 rad/s) at current low limit.", file=sys.stderr)
-        for motor in motors:
+        for motor in ctrl._motors:
             try:
                 motor.set_vel(0.0)
             except Exception:
@@ -212,13 +238,13 @@ def save_unload(
         return 130
     finally:
         if disabled:
-            for i, motor in enumerate(motors):
+            for i, motor in enumerate(ctrl._motors):
                 if saved_ilim[i] is not None:
                     try:
                         motor.set_current_limit(saved_ilim[i])
                     except Exception:
                         pass
-        can.disconnect()
+        ctrl.close()
 
 
 def main() -> int:
@@ -232,6 +258,7 @@ def main() -> int:
         torque_threshold=args.threshold,
         vel_threshold=args.vel_threshold,
         rate_hz=args.rate,
+        feedback_rate_hz=args.feedback_rate,
         settle_timeout_s=args.settle_timeout,
         read_timeout_s=args.timeout,
     )
