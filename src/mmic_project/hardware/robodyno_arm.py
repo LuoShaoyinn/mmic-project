@@ -243,6 +243,7 @@ class RobodynoArmController:
         transport_factory: Callable[
             [tuple[int, ...], str | None], tuple[CanBusHandle, list[MotorHandle]]
         ] | None = None,
+        calibration_path: Path | str | None = None,
     ) -> None:
         self.config = config or RobodynoArmConfig()
         self._transport_factory = transport_factory or _default_transport_factory
@@ -256,12 +257,13 @@ class RobodynoArmController:
         self._joint_dirs = np.ones(self.dof, dtype=np.float64)
         self._id_to_index = {mid: idx for idx, mid in enumerate(self.config.joint_ids)}
 
-        if CALIBRATION_PATH.expanduser().exists():
-            self._load_calibration(CALIBRATION_PATH)
+        cal_path = Path(calibration_path) if calibration_path is not None else CALIBRATION_PATH
+        if cal_path.expanduser().exists():
+            self._load_calibration(cal_path)
         else:
             logger.warning(
                 "Calibration file %s not found; using zero offsets and +1 directions",
-                CALIBRATION_PATH,
+                cal_path,
             )
 
         # Continuous background feedback & watchdog state
@@ -877,7 +879,12 @@ class RobodynoArmController:
             )
         return values
 
-    def send_command(self, command: ArrayLike) -> RobodynoObservation:
+    def send_command(
+        self,
+        command: ArrayLike,
+        *,
+        vel_ff: ArrayLike | None = None,
+    ) -> RobodynoObservation:
         """Validate/clip a joint command, write it to the motors, and return an observation."""
         with self._lock:
             self._require_open()
@@ -886,17 +893,19 @@ class RobodynoArmController:
                 raise RobodynoActionError("Cannot send commands when read_only=True")
             raw = _vector(command, self.dof, "command")
             bounded = self._bound_command(raw)
+            vel_ff_vec = _vector(vel_ff, self.dof, "vel_ff") if vel_ff is not None else None
             mode = self.config.control_mode
             try:
                 for idx, (motor, val) in enumerate(zip(self._motors, bounded)):
                     scalar = float(val)
                     if mode in ("position", "position_filter", "position_track"):
                         abs_cmd = float(self._zero_abs_pos[idx]) + float(self._joint_dirs[idx]) * scalar
+                        vff = float(self._joint_dirs[idx]) * float(vel_ff_vec[idx]) if vel_ff_vec is not None else 0.0
                         set_abs = getattr(motor, "set_abs_pos", None)
                         if callable(set_abs):
-                            set_abs(abs_cmd)
+                            set_abs(abs_cmd, vff)
                         else:
-                            motor.set_pos(abs_cmd - float(self._abs_offset[idx]))
+                            motor.set_pos(abs_cmd - float(self._abs_offset[idx]), vff)
                     elif mode == "velocity":
                         motor.set_vel(float(self._joint_dirs[idx]) * scalar)
                     else:

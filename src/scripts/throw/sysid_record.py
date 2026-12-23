@@ -51,6 +51,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tcp_traj  # noqa: E402
+from mmic_project.hardware import RobodynoArmConfig, RobodynoArmController  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_IDS = (0x10, 0x11, 0x12, 0x13, 0x14, 0x15)
@@ -415,15 +416,66 @@ def summarize(data: dict, joints: Sequence[Joint]) -> dict:
     return out
 
 
-def _freeze(joints: Sequence[Joint], gripper, timeout: float) -> None:
-    """Hold every joint at its current position (limits stay at the test values)."""
-    for j in joints:
-        try:
-            cur = j.motor.get_abs_pos(timeout=max(timeout, 0.05))
-            if cur is not None and math.isfinite(cur):
-                j.motor.set_abs_pos(float(cur))
-        except Exception:
-            pass
+def record_segment_controller(
+    controller: RobodynoArmController,
+    seg: tcp_traj.Segment,
+    rate: float,
+    timeout: float,
+) -> dict:
+    """Stream ``seg`` via ``RobodynoArmController`` using ``send_command(q, vel_ff=qd)``.
+
+    Arrays are ``(ticks, dof)`` in URDF joint coordinates (calibration already applied
+    by ``RobodynoArmController``). Preserves the exact ``.npz`` format of ``record_segment``.
+    """
+    slow = max(timeout, 0.05)
+    dof = controller.dof
+    inc_offset = []
+    for m in controller._motors:
+        samples = []
+        for _ in range(3):
+            a, fb = _read_abs(m, slow), m.get_feedback(timeout=slow)
+            if fb is not None:
+                samples.append(a - fb[0])
+        if not samples:
+            raise RuntimeError(f"no feedback from motor {hex(getattr(m, 'id', 0))} before {seg.name}")
+        inc_offset.append(float(np.median(samples)))
+    controller._abs_offset = np.array(inc_offset, dtype=np.float64)
+
+    rows: dict[str, list] = {k: [] for k in ("t_cmd", "t_meas", "q_cmd", "qd_cmd", "q_meas", "qd_meas", "tau_meas")}
+    late = tick = 0
+    t_start = time.perf_counter()
+    while True:
+        wait = t_start + tick / rate - time.perf_counter()
+        if wait > 0:
+            time.sleep(wait)
+        t = time.perf_counter() - t_start
+        q, qd = seg.at(t)
+        obs = controller.send_command(q, vel_ff=qd)
+        t_obs = time.perf_counter() - t_start
+        t_meas = np.full(dof, t_obs, dtype=np.float64)
+        for key, val in zip(rows, (t, t_meas, q, qd, obs.joint_position, obs.joint_velocity, obs.joint_torque)):
+            rows[key].append(val)
+        if t >= seg.duration:
+            break
+        behind = int((time.perf_counter() - t_start) * rate) - tick
+        late += max(0, behind - 1)
+        tick += max(1, behind)
+
+    out: dict = {k: np.array(v) for k, v in rows.items()}
+    drift = []
+    for k, m in enumerate(controller._motors):
+        a, fb = m.get_abs_pos(timeout=slow), m.get_feedback(timeout=slow)
+        drift.append(float(a - fb[0] - inc_offset[k]) if a is not None and fb is not None else float("nan"))
+    out.update(inc_offset=inc_offset, inc_offset_drift=drift, late_ticks=late)
+    return out
+
+
+def _freeze(controller: RobodynoArmController, gripper, timeout: float) -> None:
+    """Lock the arm into safe damping mode via RobodynoArmController and stop gripper."""
+    try:
+        controller.enter_damping()
+    except Exception:
+        pass
     if gripper is not None:
         try:
             gripper.velocity_mode()
@@ -465,18 +517,46 @@ def run(args: argparse.Namespace) -> int:
         ids, zeros, dirs = list(DEFAULT_IDS), [0.0] * 6, [1, -1, 1, 1, -1, 1]
         if args.calibration.expanduser().exists():
             ids, zeros, dirs = load_calibration(args.calibration)
-        can = FakeBus()
-        motors = [FakeMotor(mid, abs0=z + 0.1 * d) for mid, z, d in zip(ids, zeros, dirs)]
+        fake_bus = FakeBus()
+        fake_motors = [FakeMotor(mid, abs0=z + 0.1 * d) for mid, z, d in zip(ids, zeros, dirs)]
         gripper = FakeMotor(args.gripper_id, abs0=5.0, reduction=1.0) if args.gripper else None
+
+        def _transport_factory(_joint_ids, _channel):
+            return fake_bus, fake_motors
     else:
         ids, zeros, dirs = load_calibration(args.calibration)
+        _transport_factory = None
+        gripper = None
+
+    cfg = RobodynoArmConfig(
+        joint_ids=tuple(ids),
+        joint_limits=tuple(limits),
+        initial_position=tuple(0.0 for _ in ids),
+        can_channel=args.channel,
+        control_mode="position_filter" if args.mode == "filter" else "position",
+        action_mode="position",
+        rate_hz=args.rate,
+        continuous_feedback=not args.fake,
+        filter_bandwidth_hz=args.bandwidth,
+        velocity_limit=args.vel_limit,
+        read_timeout_s=args.timeout,
+        disable_on_close=False,
+    )
+    controller = RobodynoArmController(
+        cfg,
+        transport_factory=_transport_factory,
+        calibration_path=args.calibration,
+    )
+    if args.fake:
+        controller._zero_abs_pos = np.array(zeros, dtype=np.float64)
+        controller._joint_dirs = np.array(dirs, dtype=np.float64)
+    controller.open()
+    if not args.fake and args.gripper:
         from robodyno.components.can_bus.motor import Motor
-        from robodyno.interfaces import CanBus
 
-        can = CanBus(args.channel) if args.channel is not None else CanBus()
-        motors = [Motor(can, mid) for mid in ids]
-        gripper = Motor(can, args.gripper_id) if args.gripper else None
+        gripper = Motor(controller._can_bus, args.gripper_id)
 
+    motors = controller._motors
     joints = [Joint(i, ids[i], motors[i], zeros[i], dirs[i], limits[i]) for i in range(len(ids))]
     run_dir = args.out_dir.expanduser() / datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -486,6 +566,7 @@ def run(args: argparse.Namespace) -> int:
     summaries: dict[str, dict] = {}
     meta: dict = {
         "script": "sysid_record.py",
+        "controller": "RobodynoArmController",
         "git_rev": _git_rev(),
         "started": datetime.now().isoformat(timespec="seconds"),
         "host": platform.node(),
@@ -495,7 +576,7 @@ def run(args: argparse.Namespace) -> int:
         "zero_abs_pos": zeros,
         "joint_dirs": dirs,
         "urdf_limits": limits,
-        "convention": "q = dir * (abs_pos - zero_abs_pos); q_meas from get_feedback() + per-segment offset",
+        "convention": "q = dir * (abs_pos - zero_abs_pos); via RobodynoArmController",
     }
     completed = False
     try:
@@ -526,26 +607,26 @@ def run(args: argparse.Namespace) -> int:
         print(f"Plan: {len(segments)} segments, {sum(s.duration for s in segments):.0f} s, "
               f"no joint faster than {max(np.abs(s.qd).max() for s in segments):.2f} rad/s")
 
-        # Hold every joint where it is.
-        for j, a in zip(joints, abs_start):
+        # Save existing limits, apply test limits, hold start pose, and enable.
+        cur_limits = []
+        vel_limits = []
+        for j in joints:
             m = j.motor
             try:
                 saved_limits.append((float(m.get_current_limit(timeout=0.1)), float(m.get_vel_limit(timeout=0.1))))
             except Exception:
                 saved_limits.append((None, None))
-            m.set_current_limit(min(args.current_limit, getattr(m, "available_current", args.current_limit)))
-            m.set_vel_limit(min(args.vel_limit, getattr(m, "available_velocity", args.vel_limit)))
-            if args.mode == "filter":
-                m.position_filter_mode(args.bandwidth)
-            else:
-                m.position_mode()
-            m.set_abs_pos(a)
-            m.enable()
+            cur_limits.append(min(args.current_limit, getattr(m, "available_current", args.current_limit)))
+            vel_limits.append(min(args.vel_limit, getattr(m, "available_velocity", args.vel_limit)))
+        controller.set_current_limit(cur_limits)
+        controller.set_vel_limit(vel_limits)
+        controller.send_command(np.array(q_start, dtype=np.float64))
+        controller.enable()
         time.sleep(0.5)
 
         for seg in segments:
             print(f"[run ] {seg.name}: {seg.duration:.1f} s, peak {np.abs(seg.qd).max():.2f} rad/s")
-            data = record_segment(joints, seg, args.rate, args.timeout)
+            data = record_segment_controller(controller, seg, args.rate, args.timeout)
             s = summaries[seg.name] = summarize(data, joints)
             _save(run_dir, seg.name, data, {"kind": seg.name, "params": seg.params, "rate": args.rate, "mode": args.mode,
                                             "motor_ids": ids, "zeros": zeros, "dirs": dirs, "inc_offset": data["inc_offset"],
@@ -564,7 +645,6 @@ def run(args: argparse.Namespace) -> int:
             seg = tcp_traj.Segment("gripper_step", np.arange(level.size) / args.rate, level, np.zeros_like(level),
                                    {"delta_motor_rad": args.gripper_delta})
             print(f"[run ] gripper_step: {seg.duration:.1f} s, +{args.gripper_delta} motor rad then back")
-            # Direction 1 and zero g0: angles are motor rad relative to where the gripper started.
             grip = [Joint(0, args.gripper_id, gripper, g0, 1, (-math.inf, math.inf), label="gripper")]
             data = record_segment(grip, seg, args.rate, args.timeout)
             s = summaries["gripper_step"] = summarize(data, grip)
@@ -576,12 +656,12 @@ def run(args: argparse.Namespace) -> int:
         print("Done. The arm is holding its start pose; run save_unload.py to release it.")
         return 0
     except KeyboardInterrupt:
-        print("\nInterrupted: every joint is frozen where it is (run save_unload.py to release).", file=sys.stderr)
-        _freeze(joints, gripper, args.timeout)
+        print("\nInterrupted: locking joints into damping mode (run save_unload.py to release).", file=sys.stderr)
+        _freeze(controller, gripper, args.timeout)
         return 130
     except Exception as exc:
-        print(f"\nError: {exc}\nEvery joint is frozen where it is (run save_unload.py to release).", file=sys.stderr)
-        _freeze(joints, gripper, args.timeout)
+        print(f"\nError: {exc}\nLocking joints into damping mode (run save_unload.py to release).", file=sys.stderr)
+        _freeze(controller, gripper, args.timeout)
         meta["error"] = repr(exc)
         return 1
     finally:
@@ -590,16 +670,16 @@ def run(args: argparse.Namespace) -> int:
         meta["summaries"] = summaries
         (run_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         if completed:
-            # Back to the motors' own limits; the arm keeps holding the start pose.
-            for j, (cur_lim, vel_lim) in zip(joints, saved_limits):
-                try:
-                    if cur_lim:
-                        j.motor.set_current_limit(cur_lim)
-                    if vel_lim:
-                        j.motor.set_vel_limit(vel_lim)
-                except Exception:
-                    pass
-        can.disconnect()
+            try:
+                cur_restore = [c for c, _ in saved_limits]
+                vel_restore = [v for _, v in saved_limits]
+                if all(c is not None for c in cur_restore):
+                    controller.set_current_limit(cur_restore)
+                if all(v is not None for v in vel_restore):
+                    controller.set_vel_limit(vel_restore)
+            except Exception:
+                pass
+        controller.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
