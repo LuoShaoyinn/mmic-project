@@ -7,39 +7,50 @@ joint model to match.
 
 ## What the script does
 
-- It uses the pose the arm is in when it starts. Every joint holds in Robodyno
-  **position mode**, and the joints under test are commanded with
-  `set_abs_pos(pos, vel_ff)` at 200 Hz.
-- Each tick it sends one command and reads `get_feedback()`. It logs the commanded
-  position and velocity, plus the measured position, velocity and torque, with
-  timestamps.
+- The end effector follows a smooth closed 3D curve in front of the arm while its
+  orientation wobbles. All six joints move together, and each covers 56° to 110°.
+- The joint angles come from the existing IK, `SerialUrdfKinematics.solve_ik_step` in
+  `src/scripts/robodyno/tcp_teleop_tui.py`. The path is defined in
+  `src/scripts/throw/tcp_traj.py`.
+- Every joint is in Robodyno **position mode**. Each tick (100 Hz) sends
+  `set_abs_pos(pos, vel_ff)` to all six joints, then reads `get_feedback()` from all six.
 - Angles follow the calibration convention, `q = dir * (abs_pos - zero_abs_pos)`
   from `~/calibration.yaml`.
 
-| Experiment | Joints | Motion | Duration |
+| Segment | Motion | Fastest joint | Duration |
 |---|---|---|---|
-| `steps` | all | ±0.15 rad and ±0.075 rad steps, 1 s each | 9 s |
-| `chirp` | all | sine sweep 0.2→4 Hz, ±0.15 rad, peak speed ≤ 2.5 rad/s | 16 s |
-| `fast` | J2, J3, J4 | minimum-jerk 0→±0.6 rad, peak speed 1.5/3/5/7 rad/s | 20 s |
-| gripper (`--gripper`) | 0x1A | +30 motor-rad step and back | 4 s |
+| `approach` | upright zero to the start of the path | 0.5 rad/s | 7 s |
+| `lap1` | the path | 0.3 rad/s | 40 s |
+| `lap2` | the same path | 0.6 rad/s | 20 s |
+| `lap3` | the same path | 1.0 rad/s | 13 s |
+| `return` | back to the upright zero | 0.5 rad/s | 7 s |
+| gripper (`--gripper`) | 0x1A, +30 motor-rad step and back | | 4 s |
 
-The full run takes about 4 minutes. During the tests the current limit is 10 A
-and the velocity limit is 8 rad/s. If an experiment would cross a URDF joint limit,
-it is skipped and reported. If the start angles are outside the URDF limits, the run
-stops before anything moves, because the absolute positions or the calibration are
-wrong.
+The full run takes about 1.5 minutes. The same path at three speeds separates friction
+from inertia in the fit.
+
+`--max-joint-speed` (default 1.0 rad/s) scales the laps. The motors' own velocity limit
+is set to `--vel-limit` (1.5 rad/s) and the current limit to 10 A. The target is looked up
+by wall-clock time, so a slow CAN bus gives fewer samples but never a faster motion.
+
+If the start angles or the path are outside the URDF limits, the run stops before
+anything moves. Start angles outside the limits mean that the absolute positions or the
+calibration are wrong.
+
+These speeds are far below a throw. The fit covers friction, gravity, inertia and
+tracking lag, but not how the motors behave near their speed and torque limits.
 
 ## Previewing the motion
 
-`src/scripts/throw/sysid_preview.py` plays the same excitations in MuJoCo and writes a
-video, a picture of every joint's extreme poses and `stats.json` to
+`src/scripts/throw/sysid_preview.py` plays the same trajectory in MuJoCo and writes a
+real-time video, a picture of the path and `stats.json` to
 `run-logs/sysid_preview/<timestamp>/`. It accepts the same options as
 `sysid_record.py`, so preview any changed settings first. The video shows the commanded
-motion. `stats.json` also compares the torque each test needs with the torque available
+motion. `stats.json` also compares the torque each segment needs with the torque available
 at `--current-limit`.
 
-With the defaults, J2 needs more torque than it has in the 3, 5 and 7 rad/s fast moves
-and in the upper part of the chirp, so it may swing well past the commanded range.
+With the defaults, starting from the upright zero, the lowest point of the moving links is
+14 cm above the base plane and they stay within 42 cm of the base axis.
 
 ## Running it on the arm PC
 
@@ -53,14 +64,13 @@ Use the same Python environment as `tcp_teleop_tui.py`, which needs `numpy` and
    ```sh
    python src/scripts/robodyno/soft_load_zero.py
    ```
-3. Record the data (about 4 minutes):
+3. Record the data (about 1.5 minutes):
    ```sh
    python src/scripts/throw/sysid_record.py --gripper
    ```
    Useful options:
-   - `--joints 2,3`: test only some joints.
-   - `--experiments chirp`: run only some experiments.
-   - `--fast-speeds 1.5,3`: lower the fast-test speeds.
+   - `--max-joint-speed 0.5`: slow every lap down.
+   - `--lap-scales 0.3`: run only the slowest lap.
 4. Release the arm:
    ```sh
    python src/scripts/robodyno/save_unload.py
@@ -73,12 +83,14 @@ joint freezes where it is.
 
 Each run writes a new folder, `run-logs/sysid/<YYYYmmdd_HHMMSS>/` (git-ignored):
 
-- `meta.json` holds the arguments, the calibration, the start pose, each motor's
-  type, reduction, PID and limits, and a per-experiment summary: RMS tracking error,
-  peak speed and torque, a rough delay from cross-correlation, CAN timeouts, late
-  ticks, and the drift check between the incremental and absolute positions.
-- `j<k>_<kind>.npz` and `gripper_step.npz` hold the arrays `t_cmd`, `t_meas`,
-  `q_cmd`, `qd_cmd`, `q_meas`, `qd_meas` and `tau_meas`, plus `meta_json`.
+- `meta.json` holds the arguments, the path, the calibration, the start pose, each motor's
+  type, reduction, PID and limits, and a summary per segment. The summary gives the bus
+  timing (tick length, late ticks) and, for each joint, the tracking error, tracking lag,
+  peak speed and torque, CAN timeouts, and the drift between the incremental and absolute
+  positions.
+- `approach.npz`, `lap1.npz` to `lap3.npz`, `return.npz` and `gripper_step.npz` hold
+  `t_cmd` with one value per tick, and `t_meas`, `q_cmd`, `qd_cmd`, `q_meas`, `qd_meas`
+  and `tau_meas` with one row per tick and one column per joint, plus `meta_json`.
 
 `--fake` runs the whole script against simulated motors (no CAN), and
 `tests/test_sysid_record.py` covers it.

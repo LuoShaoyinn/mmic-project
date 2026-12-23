@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
-"""Preview the sysid_record.py trajectories in MuJoCo before running them on the arm.
+"""Preview the sysid_record.py trajectory in MuJoCo before running it on the arm.
 
-Plays back exactly the excitations sysid_record.py would send (same generators, same
-options; unknown options are forwarded to its parser) and writes to
+Plays back exactly the segments sysid_record.py would send (both call
+tcp_traj.build_all; unknown options are forwarded to the recorder's parser) and writes to
 <out-dir>/<YYYYmmdd_HHMMSS>/:
 
-  sysid_preview.mp4  every experiment, 3D view + a view facing the moving joint
-  range.png          start pose and both extreme poses of each joint
-  stats.json         joint range, gripper-tip travel, clearances, torque needed
+  sysid_preview.mp4  the whole run in real time, 3D + side view, with joint speed bars
+  range.png          3D / side / top view of the path and the joint ranges
+  stats.json         joint ranges, speeds, clearances, torque needed
 
 The video shows the COMMANDED motion (kinematic playback), not a dynamics simulation.
-stats.json adds two checks based on the URDF masses:
-  - peak torque the command needs (inverse dynamics, no motor rotor inertia, so it is a
-    lower bound) next to the torque available at --current-limit;
-  - the range reached when torque and speed saturate, from a 1-DoF simulation of the
-    tested joint (the others locked) under three assumed sets of controller gains. The
-    real gains are what sysid is for, so treat it as an estimate of how far it may swing.
+The torque is inverse dynamics on the URDF masses without motor rotor inertia, so it is a
+lower bound; compare it with the torque available at --current-limit.
 
 Needs mujoco, numpy, pillow, imageio[ffmpeg]; no robodyno SDK and no arm. The meshes in
 assets/ are Git LFS files: without git-lfs, pass --mesh-root <dir containing meshes/*.stl>.
@@ -26,7 +22,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import multiprocessing
+import os
+import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -36,6 +36,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sysid_record as rec  # noqa: E402
+import tcp_traj  # noqa: E402
 
 ASSETS = rec.REPO_ROOT / "assets" / "robodyno_arm"
 URDF = ASSETS / "robodyno_arm_gripper.urdf"
@@ -47,13 +48,12 @@ FONTS = (
 )
 # Joint torque per phase ampere: SDK motor constant (8.27/470 Nm/A) times the reduction.
 TORQUE_PER_AMP = np.array([65.5] * 4 + [15.203] * 2) * 8.27 / 470.0
-# Camera facing each joint's plane of motion: (azimuth, elevation) in degrees.
-JOINT_VIEW = {1: (90, -89), 2: (90, -5), 3: (90, -5), 4: (90, -5), 5: (90, -89), 6: (90, -5)}
-VIEW_3D = (130, -18)
+# Cameras: (azimuth, elevation) in degrees.
+VIEW_3D, VIEW_SIDE, VIEW_TOP = (130, -22), (90, -5), (90, -89)
 PANEL_W, PANEL_H = 640, 720
-RED, BLUE, ORANGE = (0.90, 0.25, 0.20), (0.15, 0.45, 0.90), (1.0, 0.60, 0.05)
-# Assumed (position kp in 1/s, velocity-loop bandwidth in rad/s) for the overshoot estimate.
-ASSUMED_GAINS = ((10.0, 30.0), (20.0, 60.0), (30.0, 120.0))
+TABLE_H = 330
+BLUE, ORANGE, GREY = (0.15, 0.45, 0.90), (0.95, 0.50, 0.05), (0.55, 0.60, 0.66)
+INK, MUTED = (20, 24, 30), (70, 78, 88)
 
 
 def _is_lfs_pointer(path: Path) -> bool:
@@ -144,48 +144,16 @@ class Arm:
                     best, pair = dist, f"{na}-{nb}"
         return float(best), pair
 
-    def torque_needed(self, q0: np.ndarray, j: int, exc: rec.Excitation, rate: float) -> float:
-        acc = np.gradient(exc.vel, 1.0 / rate)
+    def torque_needed(self, seg: tcp_traj.Segment) -> np.ndarray:
+        """(samples, 6) joint torque that the commanded motion needs."""
+        acc = np.gradient(seg.qd, seg.t, axis=0)
         d = mujoco.MjData(self.m)
-        peak = 0.0
-        for off, v, a in zip(exc.offset, exc.vel, acc):
-            d.qpos[self.qadr] = q0
-            d.qpos[self.qadr[j]] += off
-            d.qvel[:] = 0
-            d.qacc[:] = 0
-            d.qvel[self.vadr[j]] = v
-            d.qacc[self.vadr[j]] = a
+        out = np.empty_like(seg.q)
+        for i in range(seg.t.size):
+            d.qpos[self.qadr], d.qvel[self.vadr], d.qacc[self.vadr] = seg.q[i], seg.qd[i], acc[i]
             mujoco.mj_inverse(self.m, d)
-            peak = max(peak, abs(d.qfrc_inverse[self.vadr[j]]))
-        return float(peak)
-
-    def swing(self, q0: np.ndarray, j: int, exc: rec.Excitation, rate: float, tau_max: float,
-              vel_max: float) -> tuple[float, float]:
-        """(lowest, highest) offset reached under torque/speed saturation, over ASSUMED_GAINS."""
-        d, a = mujoco.MjData(self.m), self.vadr[j]
-        full = np.zeros((self.m.nv, self.m.nv))
-        grid = np.linspace(-math.pi, math.pi, 361)
-        inertia, gravity = np.empty(grid.size), np.empty(grid.size)
-        for i, off in enumerate(grid):
-            d.qpos[self.qadr] = q0
-            d.qpos[self.qadr[j]] += off
-            mujoco.mj_forward(self.m, d)
-            mujoco.mj_fullM(self.m, d, full)
-            inertia[i], gravity[i] = full[a, a], d.qfrc_bias[a]
-        damping, sub = self.m.dof_damping[a], 10
-        h = 1.0 / rate / sub
-        lo = hi = 0.0
-        for kp, wv in ASSUMED_GAINS:
-            q = v = 0.0
-            for off, ff in zip(exc.offset, exc.vel):
-                for _ in range(sub):
-                    inert, grav = np.interp(q, grid, inertia), np.interp(q, grid, gravity)
-                    v_des = min(vel_max, max(-vel_max, kp * (off - q) + ff))
-                    tau = min(tau_max, max(-tau_max, inert * wv * (v_des - v) + grav))
-                    v += h * (tau - grav - damping * v) / inert
-                    q += h * v
-                lo, hi = min(lo, q), max(hi, q)
-        return math.degrees(lo), math.degrees(hi)
+            out[i] = d.qfrc_inverse[self.vadr]
+        return out
 
 
 class View:
@@ -201,8 +169,8 @@ class View:
 
     def panel(self, q: np.ndarray, cam: tuple[float, float], ghosts=(), paths=()) -> np.ndarray:
         c = mujoco.MjvCamera()
-        c.lookat[:] = (0.0, -0.05, 0.40)
-        c.distance = 1.55
+        c.lookat[:] = (0.12, 0.0, 0.33)
+        c.distance = 1.45
         c.azimuth, c.elevation = cam
         self.arm.pose(q)
         self.r.update_scene(self.arm.d, c, self.opt)
@@ -229,13 +197,93 @@ class View:
         return self.r.render().copy()
 
 
-def arc(arm: Arm, q0: np.ndarray, j: int, lo: float, hi: float, n: int = 40) -> np.ndarray:
-    pts = []
-    for off in np.linspace(lo, hi, n):
-        q = q0.copy()
-        q[j] += off
-        pts.append(arm.tip(q))
-    return np.array(pts)
+def _segment_title(name: str, zh: bool) -> str:
+    if not zh:
+        return name
+    return {"approach": "慢速移到起点", "return": "慢速回到零位"}.get(name, f"第 {name[3:]} 圈")
+
+
+def _speed_bars(dr: ImageDraw.ImageDraw, view: View, qd: np.ndarray, limit: float) -> None:
+    """Joint speeds in the bottom-left corner of the side view (below the arm base)."""
+    left, top, width = PANEL_W + 16, 562, 260
+    dr.rectangle((left, top, left + 400, PANEL_H - 8), fill=(248, 250, 252))
+    label = f"关节速度 rad/s（红线 = 上限 {limit:g}）" if view.zh else f"joint speed rad/s (red = limit {limit:g})"
+    dr.text((left + 12, top + 4), label, font=view.font(17), fill=MUTED)
+    x0, y0 = left + 48, top + 32
+    for k, v in enumerate(np.abs(qd)):
+        y = y0 + 19 * k
+        dr.text((left + 12, y - 4), f"J{k + 1}", font=view.font(17), fill=INK)
+        dr.rectangle((x0, y, x0 + width, y + 11), fill=(214, 219, 225))
+        dr.rectangle((x0, y, x0 + width * min(v / limit, 1.1), y + 11), fill=(38, 115, 230))
+        dr.text((x0 + width + 34, y - 4), f"{v:.2f}", font=view.font(17), fill=INK)
+    dr.line((x0 + width, y0 - 3, x0 + width, y0 + 19 * 5 + 14), fill=(200, 60, 30), width=3)
+
+
+def _render_frames(job: dict) -> str:
+    """Worker: render frames [first, last) of the whole run into job["out"]."""
+    import imageio.v2 as imageio
+
+    arm = Arm(load_model(job["mesh_root"]))
+    view = View(arm, job["font"])
+    segs, starts = job["segments"], job["starts"]
+    with imageio.get_writer(job["out"], fps=job["fps"], codec="libx264", quality=7, macro_block_size=8) as w:
+        for f in range(job["first"], job["last"]):
+            t = f / job["fps"]
+            i = int(np.searchsorted(starts, t, side="right")) - 1
+            seg = segs[i]
+            q, qd = seg.at(t - starts[i])
+            paths = [(job["trace"], BLUE, 0.002)]
+            im = Image.fromarray(np.hstack([view.panel(q, VIEW_3D, (), paths), view.panel(q, VIEW_SIDE, (), paths)]))
+            dr = ImageDraw.Draw(im)
+            dr.text((24, 18), _segment_title(seg.name, view.zh), font=view.font(38), fill=INK)
+            peak = np.abs(seg.qd).max()
+            info = (f"{t - starts[i]:4.1f} / {seg.duration:.1f} s   原速   本段最快关节 {peak:.2f} rad/s" if view.zh
+                    else f"{t - starts[i]:4.1f} / {seg.duration:.1f} s   real time   fastest joint {peak:.2f} rad/s")
+            dr.text((24, 68), info, font=view.font(24), fill=MUTED)
+            _speed_bars(dr, view, qd, job["limit"])
+            w.append_data(np.asarray(im))
+    return job["out"]
+
+
+def render_video(out: Path, job: dict, n_frames: int, n_jobs: int) -> None:
+    """Render frame ranges in parallel processes, then join them without re-encoding."""
+    import imageio_ffmpeg
+
+    edges = np.linspace(0, n_frames, n_jobs + 1).astype(int)
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs = [{**job, "first": int(a), "last": int(b), "out": f"{tmp}/part{i}.mp4"}
+                for i, (a, b) in enumerate(zip(edges[:-1], edges[1:]))]
+        with multiprocessing.get_context("spawn").Pool(n_jobs) as pool:
+            parts = pool.map(_render_frames, jobs, chunksize=1)
+        listing = Path(tmp) / "parts.txt"
+        listing.write_text("".join(f"file '{p}'\n" for p in parts))
+        subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-f", "concat", "-safe", "0",
+                        "-i", str(listing), "-c", "copy", str(out)], check=True)
+
+
+def draw_range(arm: Arm, view: View, lap: tcp_traj.Segment, trace: np.ndarray, approach: np.ndarray, stats: dict) -> Image.Image:
+    """Three views of the path with four poses on it, and the joint table underneath."""
+    sheet = Image.new("RGB", (3 * PANEL_W, PANEL_H + TABLE_H), "white")
+    dr = ImageDraw.Draw(sheet)
+    poses = [lap.q[int(lap.t.size * f)] for f in (0.125, 0.375, 0.625, 0.875)]
+    names = ("3D", "侧视", "俯视") if view.zh else ("3D", "side", "top")
+    for i, (cam, name) in enumerate(zip((VIEW_3D, VIEW_SIDE, VIEW_TOP), names)):
+        img = view.panel(poses[0], cam, [(q, BLUE, 0.18) for q in poses[1:]], [(trace, ORANGE, 0.004), (approach, GREY, 0.002)])
+        sheet.paste(Image.fromarray(img), (i * PANEL_W, 0))
+        dr.text((i * PANEL_W + 24, 20), name, font=view.font(34), fill=INK)
+    note = "橙线：夹爪尖轨迹   灰线：从零位过去的路线   地砖 10 cm" if view.zh else "orange: fingertip path   grey: approach from zero   10 cm tiles"
+    dr.text((24, 68), note, font=view.font(20), fill=MUTED)
+    heads = ("关节", "轨迹范围", "最高速度 rad/s", "需要力矩 / 可用 N·m") if view.zh else ("joint", "range on path", "top speed rad/s", "torque needed / available Nm")
+    xs = (40, 200, 620, 1020)
+    for x, h in zip(xs, heads):
+        dr.text((x, PANEL_H + 18), h, font=view.font(24), fill=MUTED)
+    for k in range(6):
+        j = stats["joints"][f"j{k + 1}"]
+        row = (f"J{k + 1}", f"{j['lap_range_deg'][0]:+.0f}° ~ {j['lap_range_deg'][1]:+.0f}°", f"{j['peak_speed']:.2f}",
+               f"{j['peak_torque_Nm']:.1f} / {j['torque_available_Nm']:.1f}")
+        for x, txt in zip(xs, row):
+            dr.text((x, PANEL_H + 60 + 42 * k), txt, font=view.font(26), fill=INK)
+    return sheet
 
 
 def main() -> int:
@@ -244,135 +292,52 @@ def main() -> int:
     p.add_argument("--mesh-root", type=Path, default=None, help="Folder that contains meshes/*.stl")
     p.add_argument("--preview-dir", type=Path, default=rec.REPO_ROOT / "run-logs" / "sysid_preview")
     p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--slow-speedup", type=float, default=3.0, help="Playback speed of steps/chirp; fast is real time")
+    p.add_argument("--jobs", type=int, default=max(1, min(6, (os.cpu_count() or 2) - 2)), help="Render processes")
     p.add_argument("--no-video", action="store_true")
     args, rest = p.parse_known_args()
     ra = rec._parse_args(rest)
     arm = Arm(load_model(args.mesh_root))
     font = next((f for f in FONTS if Path(f).exists()), None)
-    view = View(arm, font)
+    q0 = np.array(args.q0, dtype=float)
+    segs, _ = tcp_traj.build_all(q0, ra.max_joint_speed, ra.lap_scales, ra.move_speed, ra.rate, urdf=ra.urdf)
+    laps = [s for s in segs if s.name.startswith("lap")]
     out = args.preview_dir / datetime.now().strftime("%Y%m%d_%H%M%S")
     out.mkdir(parents=True)
-    q0 = np.array(args.q0, dtype=float)
-    tau_avail = np.minimum(ra.current_limit * TORQUE_PER_AMP, arm.effort)
-
-    plan: list[tuple[int, rec.Excitation]] = []
-    for k in ra.joints:
-        if "steps" in ra.experiments:
-            plan.append((k, rec.make_steps(ra.step_amp, ra.step_hold, ra.rate)))
-        if "chirp" in ra.experiments:
-            plan.append((k, rec.make_chirp(ra.chirp_amp, ra.chirp_f0, ra.chirp_f1, ra.chirp_duration, ra.chirp_max_vel, ra.rate)))
-        if "fast" in ra.experiments and k in ra.fast_joints:
-            plan.append((k, rec.make_fast(ra.fast_amp, ra.fast_speeds, ra.fast_pause, ra.rate)))
 
     # ---- numbers
-    stats: dict = {"q0": q0.tolist(), "tip_start_m": arm.tip(q0).tolist(), "torque_available_Nm": tau_avail.tolist(),
-                   "current_limit_A": ra.current_limit, "experiments": {}, "joints": {}}
-    radius_start, _ = arm.extent(q0)
-    stats["radius_start_m"] = radius_start
-    for k, exc in plan:
-        j = k - 1
-        path = arc(arm, q0, j, exc.offset.min(), exc.offset.max())
-        lever = np.linalg.norm(np.diff(path, axis=0), axis=1).sum() / max(np.ptp(exc.offset), 1e-9)
-        e = {"offset_deg": [math.degrees(exc.offset.min()), math.degrees(exc.offset.max())],
-             "tip_travel_m": float(np.linalg.norm(path - arm.tip(q0), axis=1).max()),
-             "peak_joint_speed": float(np.abs(exc.vel).max()), "peak_tip_speed": float(np.abs(exc.vel).max() * lever),
-             "seconds": exc.offset.size / ra.rate}
-        e["reached_deg_est"] = arm.swing(q0, j, exc, ra.rate, tau_avail[j], ra.vel_limit)
-        if exc.kind != "steps":  # an ideal step has no finite torque
-            e["torque_needed_Nm"] = arm.torque_needed(q0, j, exc, ra.rate)
-        if exc.kind == "fast":
-            e["per_speed"] = []
-            for v in ra.fast_speeds:
-                one = rec.make_fast(ra.fast_amp, [v], ra.fast_pause, ra.rate)
-                e["per_speed"].append({"speed": v, "torque_needed_Nm": arm.torque_needed(q0, j, one, ra.rate),
-                                       "reached_deg_est": arm.swing(q0, j, one, ra.rate, tau_avail[j], ra.vel_limit)})
-        stats["experiments"][f"j{k}_{exc.kind}"] = e
-    for k in ra.joints:
-        lo = min(x.offset.min() for kk, x in plan if kk == k)
-        hi = max(x.offset.max() for kk, x in plan if kk == k)
-        qs = [q0 + np.eye(6)[k - 1] * o for o in np.linspace(lo, hi, 9)]
-        ext = [arm.extent(q) for q in qs]
-        gaps = [arm.self_distance(q) for q in qs]
-        stats["joints"][f"j{k}"] = {"offset_deg": [math.degrees(lo), math.degrees(hi)], "max_radius_m": max(e[0] for e in ext),
-                                    "min_height_m": min(e[1] for e in ext), "min_self_gap_m": min(gaps)[0], "gap_pair": min(gaps)[1]}
+    tau_avail = np.minimum(ra.current_limit * TORQUE_PER_AMP, arm.effort)
+    tau = {s.name: np.abs(arm.torque_needed(s)).max(axis=0) for s in segs}
+    stats: dict = {"q0": q0.tolist(), "max_joint_speed": ra.max_joint_speed, "motor_vel_limit": ra.vel_limit,
+                   "current_limit_A": ra.current_limit, "total_s": sum(s.duration for s in segs), "segments": {}, "joints": {}}
+    for s in segs:
+        tips = np.array([arm.tip(q) for q in s.q])
+        stats["segments"][s.name] = {
+            "seconds": s.duration, "peak_joint_speed": np.abs(s.qd).max(axis=0).tolist(), "peak_torque_Nm": tau[s.name].tolist(),
+            "peak_tip_speed": float(np.linalg.norm(np.gradient(tips, s.t, axis=0), axis=1).max()),
+            "tip_min_m": tips.min(axis=0).tolist(), "tip_max_m": tips.max(axis=0).tolist()}
+    for k in range(6):
+        q_all = np.concatenate([s.q[:, k] for s in segs])
+        stats["joints"][f"j{k + 1}"] = {
+            "lap_range_deg": np.degrees([laps[0].q[:, k].min(), laps[0].q[:, k].max()]).tolist(),
+            "full_range_deg": np.degrees([q_all.min(), q_all.max()]).tolist(),
+            "peak_speed": float(max(np.abs(s.qd[:, k]).max() for s in segs)),
+            "peak_torque_Nm": float(max(t[k] for t in tau.values())), "torque_available_Nm": float(tau_avail[k])}
+    # Every lap follows the same path and return retraces approach, so two segments cover all poses.
+    poses = [q for s in (segs[0], laps[0]) for q in s.q[np.linspace(0, s.t.size - 1, 60).astype(int)]]
+    ext, gaps = [arm.extent(q) for q in poses], [arm.self_distance(q) for q in poses]
+    stats.update(max_radius_m=max(e[0] for e in ext), min_height_m=min(e[1] for e in ext),
+                 min_self_gap_m=min(gaps)[0], gap_pair=min(gaps)[1])
     (out / "stats.json").write_text(json.dumps(stats, indent=2))
 
-    # ---- extreme poses
-    n = len(ra.joints)
-    cols = 3
-    sheet = Image.new("RGB", (cols * PANEL_W, math.ceil(n / cols) * PANEL_H), "white")
-    for i, k in enumerate(ra.joints):
-        s = stats["joints"][f"j{k}"]
-        lo, hi = np.radians(s["offset_deg"])
-        unit = np.eye(6)[k - 1]
-        mine = [v for kk, v in stats["experiments"].items() if kk.startswith(f"j{k}_")]
-        r_lo = min(v["reached_deg_est"][0] for v in mine)
-        r_hi = max(v["reached_deg_est"][1] for v in mine)
-        over = max(-r_lo, r_hi) > max(abs(x) for x in s["offset_deg"]) + 10  # degrees
-        ghosts = [(q0 + unit * lo, BLUE, 0.35), (q0 + unit * hi, RED, 0.35)]
-        paths = [(arc(arm, q0, k - 1, lo, 0), BLUE, 0.004), (arc(arm, q0, k - 1, 0, hi), RED, 0.004)]
-        if over:
-            paths += [(arc(arm, q0, k - 1, math.radians(r_lo), lo), ORANGE, 0.004),
-                      (arc(arm, q0, k - 1, hi, math.radians(r_hi)), ORANGE, 0.004)]
-        img = view.panel(q0, JOINT_VIEW[k], ghosts, paths)
-        im = Image.fromarray(img)
-        dr = ImageDraw.Draw(im)
-        travel = max(v["tip_travel_m"] for v in mine)
-        top = JOINT_VIEW[k][1] < -80
-        if view.zh:
-            head = f"J{k}  {s['offset_deg'][0]:+.1f}° ~ {s['offset_deg'][1]:+.1f}°"
-            sub = f"夹爪尖最多移动 {travel * 100:.0f} cm · {'俯视' if top else '侧视'} · 地砖 10 cm"
-        else:
-            head = f"J{k}  {s['offset_deg'][0]:+.1f} .. {s['offset_deg'][1]:+.1f} deg"
-            sub = f"tip travel {travel * 100:.0f} cm, {'top' if top else 'side'} view, 10 cm tiles"
-        dr.text((24, 20), head, font=view.font(38), fill=(20, 24, 30))
-        dr.text((24, 70), sub, font=view.font(24), fill=(70, 78, 88))
-        if over:
-            warn = (f"橙色：力矩不够时可能冲到 {r_lo:.0f}° ~ {r_hi:+.0f}°（估算）" if view.zh
-                    else f"orange: may swing to {r_lo:.0f} .. {r_hi:+.0f} deg if torque saturates (estimate)")
-            dr.text((24, 104), warn, font=view.font(22), fill=(200, 100, 0))
-        sheet.paste(im, ((i % cols) * PANEL_W, (i // cols) * PANEL_H))
-    sheet.save(out / "range.png")
-    print(json.dumps(stats, indent=1))
-
-    # ---- video
+    # ---- pictures
+    trace = np.array([arm.tip(q) for q in laps[0].q[np.linspace(0, laps[0].t.size - 1, 181).astype(int)]])
+    approach = np.array([arm.tip(q) for q in segs[0].q[np.linspace(0, segs[0].t.size - 1, 61).astype(int)]])
+    draw_range(arm, View(arm, font), laps[0], trace, approach, stats).save(out / "range.png")
     if not args.no_video:
-        import imageio.v2 as imageio
-
-        names = {"steps": "小阶跃", "chirp": "扫频", "fast": "快速往返"} if view.zh else {}
-        with imageio.get_writer(out / "sysid_preview.mp4", fps=args.fps, codec="libx264", quality=7, macro_block_size=8) as w:
-            for k, exc in plan:
-                j, unit = k - 1, np.eye(6)[k - 1]
-                speed = 1.0 if exc.kind == "fast" else args.slow_speedup
-                step = ra.rate * speed / args.fps
-                lo, hi = exc.offset.min(), exc.offset.max()
-                ghosts = [(q0 + unit * lo, BLUE, 0.12), (q0 + unit * hi, RED, 0.12)]
-                paths = [(arc(arm, q0, j, lo, 0, 20), BLUE, 0.003), (arc(arm, q0, j, 0, hi, 20), RED, 0.003)]
-                info = stats["experiments"][f"j{k}_{exc.kind}"]
-                need = np.full(exc.offset.size, info.get("torque_needed_Nm", np.nan))
-                if exc.kind == "fast":
-                    edges = np.cumsum([0] + [rec.make_fast(ra.fast_amp, [v], ra.fast_pause, ra.rate).offset.size
-                                             - round(ra.fast_pause * ra.rate) for v in ra.fast_speeds])
-                    for a, b, seg in zip(edges[:-1], edges[1:], info["per_speed"]):
-                        need[a + round(ra.fast_pause * ra.rate) : b + round(ra.fast_pause * ra.rate)] = seg["torque_needed_Nm"]
-                    need[: round(ra.fast_pause * ra.rate)] = np.nan
-                for f in range(int(exc.offset.size / step)):
-                    i = int(f * step)
-                    q = q0 + unit * exc.offset[i]
-                    frame = np.hstack([view.panel(q, VIEW_3D, ghosts, paths), view.panel(q, JOINT_VIEW[k], ghosts, paths)])
-                    im = Image.fromarray(frame)
-                    dr = ImageDraw.Draw(im)
-                    dr.text((24, 18), f"J{k}  {names.get(exc.kind, exc.kind)}", font=view.font(38), fill=(20, 24, 30))
-                    dr.text((24, 68), f"{math.degrees(exc.offset[i]):+6.1f}°   {exc.vel[i]:+5.2f} rad/s   {i / ra.rate:4.1f} s   x{speed:g}",
-                            font=view.font(24), fill=(70, 78, 88))
-                    if np.isfinite(need[i]):
-                        bad = need[i] > tau_avail[j]
-                        text = (f"这一档峰值力矩：需要 {need[i]:.1f}，可用 {tau_avail[j]:.1f} N·m{'  不够' if bad else ''}" if view.zh
-                                else f"peak torque: needs {need[i]:.1f}, available {tau_avail[j]:.1f} Nm")
-                        dr.text((24, 102), text, font=view.font(24), fill=(200, 60, 30) if bad else (70, 78, 88))
-                    w.append_data(np.asarray(im))
-                print(f"rendered j{k}_{exc.kind}", flush=True)
+        starts = np.cumsum([0.0] + [s.duration for s in segs[:-1]])
+        job = {"mesh_root": args.mesh_root, "font": font, "segments": segs, "starts": starts, "trace": trace,
+               "fps": args.fps, "limit": ra.max_joint_speed}
+        render_video(out / "sysid_preview.mp4", job, int(stats["total_s"] * args.fps), args.jobs)
     print(f"Output: {out}")
     return 0
 
