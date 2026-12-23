@@ -79,6 +79,20 @@ Use the same Python environment as `tcp_teleop_tui.py`, which needs `numpy` and
 When the run finishes, the arm holds its start pose. On Ctrl-C or an error, every
 joint freezes where it is.
 
+## Checking a run
+
+```sh
+python src/scripts/throw/sysid_check.py
+```
+
+This prints a report on the newest run: the control rate that was really reached and, for
+each joint, the tracking error, lag, peak torque and shaking (measured motion above 5 Hz,
+with its main frequency). Pass run folders as arguments to compare runs.
+
+If the joints shake, try `sysid_record.py --mode filter`. In the default `position` mode the
+motor follows the raw targets, which jump once per tick. In `filter` mode the motor smooths
+them, as `tcp_teleop_tui.py` and `soft_load_zero.py` do, at the cost of more lag.
+
 ## Output
 
 Each run writes a new folder, `run-logs/sysid/<YYYYmmdd_HHMMSS>/` (git-ignored):

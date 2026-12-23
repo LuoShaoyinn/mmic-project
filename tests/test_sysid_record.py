@@ -1,4 +1,4 @@
-"""Tests for src/scripts/throw: tcp_traj.py and sysid_record.py (--fake run)."""
+"""Tests for src/scripts/throw: tcp_traj.py, sysid_record.py (--fake run) and sysid_check.py."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ def _load(name: str, rel: str):
 
 sysid = _load("sysid_record", "src/scripts/throw/sysid_record.py")
 traj = sys.modules["tcp_traj"]
+check = _load("sysid_check", "src/scripts/throw/sysid_check.py")
 RATE = 100.0
 
 
@@ -83,7 +84,13 @@ def test_vel_limit_must_leave_headroom():
         sysid._parse_args(["--max-joint-speed", "2", "--vel-limit", "1.5"])
 
 
-def test_fake_run_writes_data_and_meta(tmp_path):
+def test_shake_measures_the_vibration_not_the_motion():
+    t = np.arange(0, 12, 0.01)
+    rms, freq = check.shake(t, np.sin(2 * np.pi * 0.3 * t) + 0.1 * np.sin(2 * np.pi * 20 * t), 5.0)
+    assert rms == pytest.approx(0.1 / np.sqrt(2), rel=0.02) and freq == pytest.approx(20, abs=0.1)
+
+
+def test_fake_run_writes_data_and_meta(tmp_path, capsys):
     rc = sysid.main([
         # 2 rad/s: at 4 rad/s the lap needs ~31 rad/s^2, more than the fake joints can do (11.5).
         "--fake", "--max-joint-speed", "2", "--lap-scales", "1", "--move-speed", "2", "--vel-limit", "3",
@@ -106,3 +113,7 @@ def test_fake_run_writes_data_and_meta(tmp_path):
     assert np.abs(drift).max() < 0.2  # the fake joints may still be settling between the two reads
     back = np.load(run_dir / "return.npz")
     assert np.allclose(back["q_cmd"][-1], meta["q_start"], atol=1e-6)
+    capsys.readouterr()
+    check.report(run_dir, 5.0)
+    text = capsys.readouterr().out
+    assert "-- lap1:" in text and text.count("j6: err") == 3
