@@ -209,13 +209,14 @@ def soft_load_zero(
         ctrl.open()
         start_obs = ctrl.read_observation()
         start_pos = start_obs.joint_position.tolist()
-        deltas = [t - s for s, t in zip(start_pos, targets)]
+        goal_pos = [0.0] * n
+        deltas = [t - s for s, t in zip(start_pos, goal_pos)]
         max_delta = max(abs(d) for d in deltas)
         # Cosine profile peak velocity is (pi / 2) * (max_delta / duration)
         duration_s = max(min_duration_s, (0.5 * math.pi * max_delta / speed) if max_delta > 1e-4 else 0.0)
 
-        print("Start abs_pos:  [" + ", ".join(f"{p:+.4f}" for p in start_pos) + "] rad")
-        print("Target abs_pos: [" + ", ".join(f"{p:+.4f}" for p in targets) + "] rad")
+        print("Start q (cal):  [" + ", ".join(f"{p:+.4f}" for p in start_pos) + "] rad")
+        print("Target q (cal): [" + ", ".join(f"{p:+.4f}" for p in goal_pos) + "] rad")
         print("Delta:          [" + ", ".join(f"{d:+.4f}" for d in deltas) + "] rad")
         print(
             f"Max delta: {max_delta:.4f} rad | speed <= {speed:.3f} rad/s | "
@@ -256,13 +257,13 @@ def soft_load_zero(
                 ctrl.send_command(waypoint)
                 time.sleep(dt)
         else:
-            ctrl.send_command(list(targets))
+            ctrl.send_command(goal_pos)
 
         final_obs = ctrl.read_observation()
         final_pos = final_obs.joint_position.tolist()
-        errors = [t - p for t, p in zip(targets, final_pos)]
+        errors = [t - p for t, p in zip(goal_pos, final_pos)]
         max_err = max(abs(e) for e in errors)
-        print("Final abs_pos:  [" + ", ".join(f"{p:+.4f}" for p in final_pos) + "] rad")
+        print("Final q (cal):  [" + ", ".join(f"{p:+.4f}" for p in final_pos) + "] rad")
         print("Residual error: [" + ", ".join(f"{e:+.4f}" for e in errors) + "] rad")
         if max_err <= 0.1:
             completed = True

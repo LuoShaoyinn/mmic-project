@@ -288,12 +288,16 @@ def _load_calibration(path: Path) -> tuple[list[int], np.ndarray, np.ndarray]:
     return joint_ids, np.array(zero_abs, dtype=np.float64), np.array(joint_dirs, dtype=np.float64)
 
 
-def _abs_to_q(abs_pos: np.ndarray, zero_abs: np.ndarray, dirs: np.ndarray) -> np.ndarray:
-    return dirs * (abs_pos - zero_abs)
+def _abs_to_q(q_cal: np.ndarray, zero_abs: np.ndarray, dirs: np.ndarray) -> np.ndarray:
+    del zero_abs, dirs
+    # RobodynoArmController applies ~/calibration.yaml (zero_abs_pos + joint_dirs) by default.
+    return q_cal.copy()
 
 
 def _q_to_abs(q: np.ndarray, zero_abs: np.ndarray, dirs: np.ndarray) -> np.ndarray:
-    return zero_abs + dirs * q
+    del zero_abs, dirs
+    # RobodynoArmController applies ~/calibration.yaml (zero_abs_pos + joint_dirs) by default.
+    return q.copy()
 
 
 def _read_abs_all(ctrl: RobodynoArmController) -> np.ndarray | None:

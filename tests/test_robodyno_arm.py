@@ -366,3 +366,64 @@ def test_limits_and_kp_kd_apis():
 
         ctrl.set_kp_kd([1, 2, 3, 4, 5, 6], 0.4, ki=0.0)
         assert ("pid", (3.0, 0.4, 0.0)) in created["motors"][2].commands
+
+
+def test_calibration_double_offset_roundtrip(tmp_path, monkeypatch):
+    import mmic_project.hardware.robodyno_arm as mod
+
+    cal_file = tmp_path / "calibration.yaml"
+    cal_file.write_text(
+        "\n".join(
+            [
+                "joint_ids:",
+                "  - 0x10",
+                "  - 0x11",
+                "  - 0x12",
+                "  - 0x13",
+                "  - 0x14",
+                "  - 0x15",
+                "zero_abs_pos:",
+                "  - 5.1",
+                "  - 4.9",
+                "  - 5.0",
+                "  - 5.2",
+                "  - 4.8",
+                "  - 5.0",
+                "joint_dirs:",
+                "  - 1",
+                "  - -1",
+                "  - 1",
+                "  - -1",
+                "  - 1",
+                "  - -1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # FakeMotor.get_abs_pos returns rel_pos + 5.0 => abs_offset = 5.0 for all joints.
+    # Starting at rel_pos = [0.2, 0.1, 0.0, 0.3, -0.1, 0.25]:
+    # abs_pos = [5.2, 5.1, 5.0, 5.3, 4.9, 5.25]
+    # abs_pos - zero_abs_pos = [0.1, 0.2, 0.0, 0.1, 0.1, 0.25]
+    # q = dir * (abs_pos - zero_abs_pos) = [0.1, -0.2, 0.0, -0.1, 0.1, -0.25]
+    monkeypatch.setattr(mod, "CALIBRATION_PATH", cal_file)
+    factory, created = make_factory([0.2, 0.1, 0.0, 0.3, -0.1, 0.25])
+    cfg = RobodynoArmConfig(continuous_feedback=False)
+    with RobodynoArmController(cfg, transport_factory=factory) as ctrl:
+        ctrl.enable()
+        for m in created["motors"]:
+            m.vel = 0.5
+            m.torque = 1.0
+        obs = ctrl.read_observation()
+        assert np.allclose(obs.joint_position, [0.1, -0.2, 0.0, -0.1, 0.1, -0.25])
+        assert np.allclose(obs.joint_velocity, [0.5, -0.5, 0.5, -0.5, 0.5, -0.5])
+        assert np.allclose(obs.joint_torque, [1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+
+        # Command calibrated q = [0, 0, 0, 0, 0, 0] -> motor should receive zero_abs_pos - abs_offset
+        obs_zero = ctrl.send_command([0.0] * 6)
+        assert np.allclose(obs_zero.joint_position, 0.0)
+        assert np.allclose(
+            [m.pos for m in created["motors"]],
+            [0.1, -0.1, 0.0, 0.2, -0.2, 0.0],
+        )

@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import math
+from pathlib import Path
 import struct
 from threading import Event, RLock, Thread
 import time
@@ -37,6 +38,7 @@ DEFAULT_INITIAL_POSITION: tuple[float, ...] = (0.0, 0.0, 1.57, 0.0, 1.57, 0.0)
 MAX_STABLE_ARM_RATE_HZ: float = 600.0
 DEFAULT_ARM_FEEDBACK_RATE_HZ: float = 500.0
 DEFAULT_GRIPPER_FEEDBACK_RATE_HZ: float = 50.0
+CALIBRATION_PATH: Path = Path.home() / "calibration.yaml"
 
 CONTROL_MODES = ("position", "position_filter", "position_track", "velocity", "torque")
 ACTION_MODES = ("position", "delta_position", "velocity", "torque")
@@ -249,7 +251,17 @@ class RobodynoArmController:
         self._enabled = False
         self._sequence = 0
         self._abs_offset = np.zeros(self.dof, dtype=np.float64)
+        self._zero_abs_pos = np.zeros(self.dof, dtype=np.float64)
+        self._joint_dirs = np.ones(self.dof, dtype=np.float64)
         self._id_to_index = {mid: idx for idx, mid in enumerate(self.config.joint_ids)}
+
+        if CALIBRATION_PATH.expanduser().exists():
+            self._load_calibration(CALIBRATION_PATH)
+        else:
+            logger.warning(
+                "Calibration file %s not found; using zero offsets and +1 directions",
+                CALIBRATION_PATH,
+            )
 
         # Continuous background feedback & watchdog state
         self._fb_stop = Event()
@@ -356,6 +368,62 @@ class RobodynoArmController:
             self._fb_has_full_frame = False
             self._watchdog_tripped = False
             self._fault_reason = None
+
+    def _load_calibration(self, path: Path) -> None:
+        """Load zero_abs_pos and joint_dirs from a calibration YAML file."""
+        cal_path = path.expanduser()
+        if not cal_path.exists():
+            raise FileNotFoundError(f"Calibration file not found: {cal_path}")
+
+        joint_ids: list[int] = []
+        zero_abs: list[float] = []
+        joint_dirs: list[int] = []
+        section: str | None = None
+        for raw in cal_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("joint_ids:"):
+                section = "ids"
+                continue
+            if line.startswith("zero_abs_pos:"):
+                section = "zero"
+                continue
+            if line.startswith("joint_dirs:"):
+                section = "dirs"
+                continue
+            if not line.startswith("-"):
+                section = None
+                continue
+            val_str = line[1:].strip()
+            if section == "ids":
+                joint_ids.append(int(val_str, 0))
+            elif section == "zero":
+                zero_abs.append(float(val_str))
+            elif section == "dirs":
+                joint_dirs.append(-1 if int(float(val_str)) < 0 else 1)
+
+        if len(zero_abs) != self.dof:
+            raise ValueError(
+                f"Calibration zero_abs_pos length ({len(zero_abs)}) does not match dof ({self.dof}) in {cal_path}"
+            )
+        if joint_ids and tuple(joint_ids) != self.config.joint_ids:
+            raise ValueError(
+                f"Calibration joint_ids ({joint_ids}) do not match config ({list(self.config.joint_ids)})"
+            )
+        if len(joint_dirs) != self.dof:
+            joint_dirs = [1] * self.dof
+
+        self._zero_abs_pos = np.array(zero_abs, dtype=np.float64)
+        self._joint_dirs = np.array(joint_dirs, dtype=np.float64)
+
+    def _raw_rel_to_q(self, rel_pos: NDArray[np.float64]) -> NDArray[np.float64]:
+        abs_pos = rel_pos + self._abs_offset
+        return self._joint_dirs * (abs_pos - self._zero_abs_pos)
+
+    def _q_to_raw_rel(self, q: NDArray[np.float64]) -> NDArray[np.float64]:
+        abs_cmd = self._zero_abs_pos + self._joint_dirs * q
+        return abs_cmd - self._abs_offset
 
     def _anchor_abs_offset(self) -> None:
         """Read abs_pos (0x16) and pos (0x0A) once at open to anchor abs_offset."""
@@ -727,9 +795,9 @@ class RobodynoArmController:
                         raise RobodynoIOError(
                             f"Timed out waiting for initial feedback from joints: {missing}"
                         )
-                    positions = self._fb_latest_pos + self._abs_offset
-                    velocities = self._fb_latest_vel.copy()
-                    torques = self._fb_latest_torque.copy()
+                    positions = self._raw_rel_to_q(self._fb_latest_pos)
+                    velocities = self._joint_dirs * self._fb_latest_vel
+                    torques = self._joint_dirs * self._fb_latest_torque
                     ts = self._fb_latest_time or time.monotonic()
 
                 temps: NDArray[np.float64] | None = None
@@ -768,7 +836,12 @@ class RobodynoArmController:
                         f"Invalid feedback from joint {self.config.joint_names[idx]}: {feedback!r}"
                     )
                 positions[idx], velocities[idx], torques[idx] = feedback
-                positions[idx] += self._abs_offset[idx]
+                positions[idx] = float(
+                    self._joint_dirs[idx]
+                    * ((positions[idx] + self._abs_offset[idx]) - self._zero_abs_pos[idx])
+                )
+                velocities[idx] *= float(self._joint_dirs[idx])
+                torques[idx] *= float(self._joint_dirs[idx])
 
                 if temps is not None:
                     temp = motor.get_temperature(timeout=self.config.read_timeout_s)
@@ -817,11 +890,12 @@ class RobodynoArmController:
                 for idx, (motor, val) in enumerate(zip(self._motors, bounded)):
                     scalar = float(val)
                     if mode in ("position", "position_filter", "position_track"):
-                        motor.set_pos(scalar - float(self._abs_offset[idx]))
+                        abs_cmd = float(self._zero_abs_pos[idx]) + float(self._joint_dirs[idx]) * scalar
+                        motor.set_pos(abs_cmd - float(self._abs_offset[idx]))
                     elif mode == "velocity":
-                        motor.set_vel(scalar)
+                        motor.set_vel(float(self._joint_dirs[idx]) * scalar)
                     else:
-                        motor.set_torque(scalar)
+                        motor.set_torque(float(self._joint_dirs[idx]) * scalar)
             except Exception as exc:
                 raise RobodynoActionError(f"Failed sending command to motors: {exc}") from exc
 
