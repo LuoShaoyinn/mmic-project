@@ -12,8 +12,9 @@ joint model to match.
 - The joint angles come from the existing IK, `SerialUrdfKinematics.solve_ik_step` in
   `src/scripts/robodyno/tcp_teleop_tui.py`. The path is defined in
   `src/scripts/throw/tcp_traj.py`.
-- Every joint is in Robodyno **position mode**. Each tick (100 Hz) sends
-  `set_abs_pos(pos, vel_ff)` to all six joints, then reads `get_feedback()` from all six.
+- Every joint is in Robodyno **position filter mode** (bandwidth 50), where the motor
+  smooths the targets between ticks. Each tick (100 Hz) sends `set_abs_pos(pos, vel_ff)`
+  to all six joints, then reads `get_feedback()` from all six.
 - Angles follow the calibration convention, `q = dir * (abs_pos - zero_abs_pos)`
   from `~/calibration.yaml`.
 
@@ -89,9 +90,23 @@ This prints a report on the newest run: the control rate that was really reached
 each joint, the tracking error, lag, peak torque and shaking (measured motion above 5 Hz,
 with its main frequency). Pass run folders as arguments to compare runs.
 
-If the joints shake, try `sysid_record.py --mode filter`. In the default `position` mode the
-motor follows the raw targets, which jump once per tick. In `filter` mode the motor smooths
-them, as `tcp_teleop_tui.py` and `soft_load_zero.py` do, at the cost of more lag.
+### Why filter mode
+
+The first real runs (2026-12-23) used plain position mode and shook. The loop held 100 Hz
+with no lost frames, so the bus was not the cause. The motors' position gain is 100, so they
+finish each 10 ms target step almost within the tick and start and stop 100 times a second.
+Peak torque on the fastest lap, same path and rate:
+
+| Joint | Position mode | Filter mode (50) | Needed by the model |
+|---|---|---|---|
+| J1 | 5.4 Nm | 1.8 Nm | 0.2 Nm |
+| J2 | 10.6 Nm | 8.1 Nm | 7.3 Nm |
+| J3 | 10.7 Nm | 5.1 Nm | 4.7 Nm |
+| J4 | 10.2 Nm | 1.8 Nm | 1.2 Nm |
+
+The tracking lag stayed at 6 to 7 ms. A higher rate alone would not fix this: reading all
+six joints takes 4.3 ms, which caps the loop at about 200 Hz. Anything that streams targets
+to this arm, including the throw, should use filter mode.
 
 ## Output
 

@@ -2,7 +2,9 @@
 """Record system-identification data for the Robodyno arm joints (and gripper).
 
 Runs on the arm PC. The end effector follows a smooth closed path (tcp_traj.py) and all
-six joints move together in POSITION mode (``set_abs_pos`` with velocity feed-forward).
+six joints move together in POSITION FILTER mode: the motor smooths the targets between
+ticks. In plain position mode (--mode position) the stiff position loop (kp 100) follows
+each 10 ms step and the arm shakes.
 Every tick commands all joints, then reads all joints, and logs commanded vs. measured
 position / velocity / torque with timestamps. Segments:
 
@@ -88,7 +90,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help="One lap per value, at this fraction of --max-joint-speed (default: 0.3,0.6,1.0)")
     p.add_argument("--move-speed", type=float, default=0.5, help="Peak joint speed of approach/return in rad/s (default: 0.5)")
     p.add_argument("--rate", type=float, default=100.0, help="Command/sample rate in Hz, all joints per tick (default: 100)")
-    p.add_argument("--mode", choices=("position", "filter"), default="position", help="Motor mode during the tests (default: position)")
+    p.add_argument("--mode", choices=("position", "filter"), default="filter", help="Motor mode during the tests (default: filter)")
     p.add_argument("--bandwidth", type=float, default=50.0, help="Filter bandwidth in Hz for --mode filter (default: 50)")
     p.add_argument("--current-limit", type=float, default=10.0, help="Joint current limit in A during tests (default: 10)")
     p.add_argument("--vel-limit", type=float, default=1.5, help="Joint velocity limit set in the motors, rad/s (default: 1.5)")
