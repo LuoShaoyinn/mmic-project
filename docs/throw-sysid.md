@@ -80,6 +80,10 @@ Use the same Python environment as `tcp_teleop_tui.py`, which needs `numpy` and
 When the run finishes, the arm holds its start pose. On Ctrl-C or an error, every
 joint freezes where it is.
 
+## Recorded data
+
+[data/sysid/](../data/sysid/README.md) holds the real run to fit and explains its format.
+
 ## Checking a run
 
 ```sh

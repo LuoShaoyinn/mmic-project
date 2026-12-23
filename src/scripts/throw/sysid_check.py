@@ -46,8 +46,9 @@ def report(run: Path, cutoff: float) -> None:
     for mid, m in meta.get("motors", {}).items():
         print(f"{mid}: {m['type']} fw {m['fw_ver']} reduction {m['reduction']} pid {m['pid']} "
               f"limits {m['vel_limit']} rad/s {m['current_limit']} A  {m['temperature']} C")
-    for path in sorted(run.glob("*.npz"), key=lambda p: p.stat().st_mtime):
-        if path.stem.startswith("gripper"):
+    for name in meta["summaries"]:  # in the order they were run
+        path = run / f"{name}.npz"
+        if name.startswith("gripper") or not path.exists():
             continue
         d = np.load(path)
         t, tm = d["t_cmd"], d["t_meas"]
