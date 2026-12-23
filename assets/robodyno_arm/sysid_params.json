@@ -1,0 +1,87 @@
+{
+  "source_run": "20261223_123036",
+  "source_git_rev": "b48c464",
+  "controller": "RobodynoArmController",
+  "control_mode": "position_filter",
+  "filter_bandwidth_hz": 50.0,
+  "command_rate_hz": 100.0,
+  "feedback_rate_hz": 500.0,
+  "fit_split": "lap1+lap3",
+  "val_split": "lap2",
+  "gripper_mass_scale": 0.1942,
+  "effective_gripper_mass_kg": 0.1748,
+  "joints": {
+    "j1": {
+      "motor_id": "0x10",
+      "motor_type": "ROBODYNO_PRO_02B",
+      "reduction": -65.5,
+      "torque_constant_nm_per_a": 1.1525,
+      "pid": [100.0, 0.02, 0.1],
+      "frictionloss_nm": 0.370,
+      "damping_nms_per_rad": 0.0528,
+      "armature_kgm2": 0.1160,
+      "tracking_lag_ms": 8.00,
+      "effective_bw_hz": 19.9
+    },
+    "j2": {
+      "motor_id": "0x11",
+      "motor_type": "ROBODYNO_PRO_02B",
+      "reduction": -65.5,
+      "torque_constant_nm_per_a": 1.1525,
+      "pid": [100.0, 0.02, 0.1],
+      "frictionloss_nm": 1.095,
+      "damping_nms_per_rad": 0.0,
+      "armature_kgm2": 0.0765,
+      "tracking_lag_ms": 7.50,
+      "effective_bw_hz": 21.2
+    },
+    "j3": {
+      "motor_id": "0x12",
+      "motor_type": "ROBODYNO_PRO_02A",
+      "reduction": -65.5,
+      "torque_constant_nm_per_a": 1.1525,
+      "pid": [100.0, 0.02, 0.1],
+      "frictionloss_nm": 1.052,
+      "damping_nms_per_rad": 0.2300,
+      "armature_kgm2": 0.0,
+      "tracking_lag_ms": 8.00,
+      "effective_bw_hz": 19.9
+    },
+    "j4": {
+      "motor_id": "0x13",
+      "motor_type": "ROBODYNO_PRO_02B",
+      "reduction": -65.5,
+      "torque_constant_nm_per_a": 1.1525,
+      "pid": [100.0, 0.02, 0.1],
+      "frictionloss_nm": 0.242,
+      "damping_nms_per_rad": 0.0,
+      "armature_kgm2": 0.0768,
+      "tracking_lag_ms": 7.75,
+      "effective_bw_hz": 20.5
+    },
+    "j5": {
+      "motor_id": "0x14",
+      "motor_type": "ROBODYNO_PRO_02A",
+      "reduction": -15.203125,
+      "torque_constant_nm_per_a": 0.2675,
+      "pid": [100.0, 0.02, 0.1],
+      "frictionloss_nm": 0.007,
+      "damping_nms_per_rad": 0.0,
+      "armature_kgm2": 0.0678,
+      "tracking_lag_ms": 8.00,
+      "effective_bw_hz": 19.9
+    },
+    "j6": {
+      "motor_id": "0x15",
+      "motor_type": "ROBODYNO_PRO_02A",
+      "reduction": -15.203125,
+      "torque_constant_nm_per_a": 0.2675,
+      "pid": [100.0, 0.02, 0.1],
+      "frictionloss_nm": 0.043,
+      "damping_nms_per_rad": 0.0,
+      "armature_kgm2": 0.0599,
+      "tracking_lag_ms": 7.75,
+      "effective_bw_hz": 20.5
+    }
+  }
+}

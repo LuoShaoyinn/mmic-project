@@ -153,7 +153,7 @@
     <origin xyz="0.000000 0.000000 0.063000" rpy="0.000000 0.000000 1.570000" />
     <axis xyz="0 0 1" />
     <limit lower="-3.14159" upper="3.14159" effort="13.38" velocity="5.97" />
-    <dynamics damping="0.1" friction="0.05" />
+    <dynamics damping="0.0528" friction="0.370" />
   </joint>
   <joint name="j2" type="revolute">
     <parent link="link1" />
@@ -161,7 +161,7 @@
     <origin xyz="0.030000 -0.000000 0.141000" rpy="1.937893 -1.570786 -1.937894" />
     <axis xyz="0 0 1" />
     <limit lower="-2.09439" upper="2.09439" effort="13.38" velocity="5.97" />
-    <dynamics damping="0.1" friction="0.05" />
+    <dynamics damping="0.0" friction="1.095" />
   </joint>
   <joint name="j3" type="revolute">
     <parent link="link2" />
@@ -169,7 +169,7 @@
     <origin xyz="0.185000 0.000000 0.151000" rpy="3.141590 0.000000 0.000000" />
     <axis xyz="0 0 1" />
     <limit lower="-2.74889" upper="2.74889" effort="13.38" velocity="5.97" />
-    <dynamics damping="0.1" friction="0.05" />
+    <dynamics damping="0.2300" friction="1.052" />
   </joint>
   <joint name="j4" type="revolute">
     <parent link="link3" />
@@ -177,7 +177,7 @@
     <origin xyz="0.185000 0.000000 0.156000" rpy="3.141590 0.000000 0.000000" />
     <axis xyz="0 0 1" />
     <limit lower="-2.82743" upper="2.82743" effort="13.38" velocity="5.97" />
-    <dynamics damping="0.1" friction="0.05" />
+    <dynamics damping="0.0" friction="0.242" />
   </joint>
   <joint name="j5" type="revolute">
     <parent link="link4" />
@@ -185,7 +185,7 @@
     <origin xyz="-0.046000 0.000000 0.121000" rpy="3.141593 1.570793 3.141593" />
     <axis xyz="0 0 1" />
     <limit lower="-6.28318" upper="6.28318" effort="3.10" velocity="25.76" />
-    <dynamics damping="0.1" friction="0.05" />
+    <dynamics damping="0.0" friction="0.007" />
   </joint>
   <joint name="j6" type="revolute">
     <parent link="link5" />
@@ -193,7 +193,7 @@
     <origin xyz="0.045000 0.000000 0.121000" rpy="0.000000 -1.570795 0.000000" />
     <axis xyz="0 0 1" />
     <limit lower="-6.28318" upper="6.28318" effort="3.10" velocity="25.76" />
-    <dynamics damping="0.1" friction="0.05" />
+    <dynamics damping="0.0" friction="0.043" />
   </joint>
   <joint name="ee_fixed" type="fixed">
     <parent link="link6" />
@@ -206,8 +206,8 @@
   <link name="gripper_base_link">
     <inertial>
       <origin xyz="0.000030 0.030051 0.000001" rpy="0 0 0" />
-      <mass value="0.8000" />
-      <inertia ixx="2.966580e-04" ixy="-5.955006e-07" ixz="5.543209e-09" iyy="1.855695e-04" iyz="-1.540019e-08" izz="3.501241e-04" />
+      <mass value="0.1554" />
+      <inertia ixx="5.761581e-05" ixy="-1.156558e-07" ixz="1.076580e-09" iyy="3.604057e-05" iyz="-2.990964e-09" izz="6.800031e-05" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -225,8 +225,8 @@
   <link name="gripper_right_finger">
     <inertial>
       <origin xyz="-0.007571 0.092971 -0.000185" rpy="0 0 0" />
-      <mass value="0.0500" />
-      <inertia ixx="7.685201e-06" ixy="-1.723819e-06" ixz="-2.016024e-09" iyy="1.653078e-06" iyz="-7.899555e-09" izz="8.446304e-06" />
+      <mass value="0.0097" />
+      <inertia ixx="1.492588e-06" ixy="-3.347936e-07" ixz="-3.915435e-10" iyy="3.210557e-07" iyz="-1.534219e-09" izz="1.640409e-06" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -247,8 +247,8 @@
   <link name="gripper_left_finger">
     <inertial>
       <origin xyz="0.007574 0.092971 -0.000250" rpy="0 0 0" />
-      <mass value="0.0500" />
-      <inertia ixx="7.685143e-06" ixy="1.723616e-06" ixz="-1.741011e-13" iyy="1.652957e-06" iyz="-1.262826e-12" izz="8.446169e-06" />
+      <mass value="0.0097" />
+      <inertia ixx="1.492577e-06" ixy="3.347541e-07" ixz="-3.381326e-14" iyy="3.210322e-07" iyz="-2.452611e-13" izz="1.640383e-06" />
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
