@@ -13,7 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import math
-from threading import RLock
+import struct
+from threading import Event, RLock, Thread
 import time
 from typing import Callable, Protocol, Sequence
 
@@ -61,6 +62,11 @@ class MotorHandle(Protocol):
     def set_pos(self, pos: float, vel_ff: float = 0.0, torque_ff: float = 0.0) -> None: ...
     def set_vel(self, vel: float, torque_ff: float = 0.0) -> None: ...
     def set_torque(self, torque: float) -> None: ...
+    def set_vel_limit(self, vel_lim: float) -> None: ...
+    def set_current_limit(self, current_lim: float) -> None: ...
+    def set_pid(self, pos_kp: float, vel_kp: float, vel_ki: float) -> None: ...
+    def get_pid(self, timeout: float | None = None) -> tuple[float, float, float] | None: ...
+    def get_abs_pos(self, timeout: float | None = None) -> float | None: ...
     def get_feedback(self, timeout: float | None = None) -> tuple[float, float, float] | None: ...
     def get_temperature(self, timeout: float | None = None) -> float | None: ...
 
@@ -130,6 +136,10 @@ class RobodynoArmConfig:
     control_mode: str = "position_filter"
     action_mode: str = "position"
     rate_hz: float = 50.0
+    feedback_rate_hz: float | None = None
+    continuous_feedback: bool = True
+    missing_frame_threshold: int = 5
+    damping_current_limit: float = 6.0
     filter_bandwidth_hz: float = 20.0
     track_vel_limit: float = 1.5
     track_acc_limit: float = 20.0
@@ -179,6 +189,15 @@ class RobodynoArmConfig:
             raise ValueError(f"action_mode={self.action_mode!r} requires a position control_mode")
 
         _validate_positive_finite(self.rate_hz, "rate_hz")
+        if self.feedback_rate_hz is not None:
+            _validate_positive_finite(self.feedback_rate_hz, "feedback_rate_hz")
+        if (
+            isinstance(self.missing_frame_threshold, bool)
+            or not isinstance(self.missing_frame_threshold, int)
+            or self.missing_frame_threshold < 1
+        ):
+            raise ValueError("missing_frame_threshold must be an integer >= 1")
+        _validate_positive_finite(self.damping_current_limit, "damping_current_limit")
         _validate_positive_finite(self.filter_bandwidth_hz, "filter_bandwidth_hz")
         _validate_positive_finite(self.track_vel_limit, "track_vel_limit")
         _validate_positive_finite(self.track_acc_limit, "track_acc_limit")
@@ -227,6 +246,24 @@ class RobodynoArmController:
         self._motors: list[MotorHandle] = []
         self._enabled = False
         self._sequence = 0
+        self._abs_offset = np.zeros(self.dof, dtype=np.float64)
+        self._id_to_index = {mid: idx for idx, mid in enumerate(self.config.joint_ids)}
+
+        # Continuous background feedback & watchdog state
+        self._fb_stop = Event()
+        self._fb_thread: Thread | None = None
+        self._fb_subscribed = False
+        self._fb_cycle = 0
+        self._fb_seen_cycle = [-1] * self.dof
+        self._fb_missed = [0] * self.dof
+        self._fb_latest_pos = np.zeros(self.dof, dtype=np.float64)
+        self._fb_latest_vel = np.zeros(self.dof, dtype=np.float64)
+        self._fb_latest_torque = np.zeros(self.dof, dtype=np.float64)
+        self._fb_latest_time = 0.0
+        self._fb_has_full_frame = False
+        self._fb_lock = RLock()
+        self._watchdog_tripped = False
+        self._fault_reason: str | None = None
 
         limits = np.asarray(self.config.joint_limits, dtype=np.float64)
         self._q_min = _snapshot(limits[:, 0])
@@ -245,6 +282,16 @@ class RobodynoArmController:
     def is_enabled(self) -> bool:
         with self._lock:
             return self._enabled
+
+    @property
+    def watchdog_tripped(self) -> bool:
+        with self._fb_lock:
+            return self._watchdog_tripped
+
+    @property
+    def fault_reason(self) -> str | None:
+        with self._fb_lock:
+            return self._fault_reason
 
     @property
     def joint_limits(self) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
@@ -283,12 +330,219 @@ class RobodynoArmController:
             self._can_bus = can_bus
             self._motors = list(motors)
             self._sequence = 0
+            self._reset_feedback_state()
             try:
                 self._configure_control_mode()
+                self._anchor_abs_offset()
+                if self.config.continuous_feedback:
+                    self._start_feedback_thread()
             except Exception as exc:
                 self.close()
                 raise RobodynoIOError(f"Failed to configure motor mode: {exc}") from exc
             return self
+
+    def _reset_feedback_state(self) -> None:
+        with self._fb_lock:
+            self._fb_cycle = 0
+            self._fb_seen_cycle = [-1] * self.dof
+            self._fb_missed = [0] * self.dof
+            self._fb_latest_pos.fill(0.0)
+            self._fb_latest_vel.fill(0.0)
+            self._fb_latest_torque.fill(0.0)
+            self._fb_latest_time = 0.0
+            self._fb_has_full_frame = False
+            self._watchdog_tripped = False
+            self._fault_reason = None
+
+    def _anchor_abs_offset(self) -> None:
+        """Read abs_pos (0x16) and pos (0x0A) once at open to anchor abs_offset."""
+        self._abs_offset = np.zeros(self.dof, dtype=np.float64)
+        for idx, motor in enumerate(self._motors):
+            get_abs = getattr(motor, "get_abs_pos", None)
+            if not callable(get_abs):
+                continue
+            try:
+                abs_pos = get_abs(timeout=self.config.read_timeout_s)
+                fb = motor.get_feedback(timeout=self.config.read_timeout_s)
+            except Exception:
+                continue
+            if (
+                abs_pos is not None
+                and fb is not None
+                and math.isfinite(abs_pos)
+                and len(fb) == 3
+                and math.isfinite(fb[0])
+            ):
+                self._abs_offset[idx] = float(abs_pos) - float(fb[0])
+
+    def _can_use_pipelined_rtr(self) -> bool:
+        return (
+            self._can_bus is not None
+            and callable(getattr(self._can_bus, "subscribe", None))
+            and callable(getattr(self._can_bus, "unsubscribe", None))
+            and callable(getattr(self._can_bus, "_send_remote", None))
+        )
+
+    def _on_feedback_frame(self, data: bytes, timestamp: float, device_id: int, cmd_id: int) -> None:
+        del timestamp, cmd_id
+        idx = self._id_to_index.get(device_id)
+        if idx is None or len(data) < 8:
+            return
+        try:
+            pos_raw, vel_raw, torque_raw = struct.unpack("<fee", data[:8])
+        except struct.error:
+            return
+        motor = self._motors[idx] if idx < len(self._motors) else None
+        rot_factor = float(getattr(motor, "_rot_factor", 1.0)) if motor is not None else 1.0
+        torque_factor = float(getattr(motor, "_torque_factor", 1.0)) if motor is not None else 1.0
+        pos = pos_raw / rot_factor
+        vel = vel_raw / rot_factor
+        torque = torque_raw * torque_factor
+        if not (math.isfinite(pos) and math.isfinite(vel) and math.isfinite(torque)):
+            return
+        with self._fb_lock:
+            self._fb_latest_pos[idx] = pos
+            self._fb_latest_vel[idx] = vel
+            self._fb_latest_torque[idx] = torque
+            self._fb_seen_cycle[idx] = self._fb_cycle
+            self._fb_missed[idx] = 0
+            self._fb_latest_time = time.monotonic()
+
+    def _start_feedback_thread(self) -> None:
+        self._stop_feedback_thread()
+        self._fb_stop.clear()
+        if self._can_use_pipelined_rtr():
+            self._can_bus.subscribe(self._on_feedback_frame, device_id=-1, cmd_id=0x0A)
+            self._fb_subscribed = True
+        self._fb_thread = Thread(
+            target=self._feedback_loop,
+            name="robodyno-feedback-watchdog",
+            daemon=True,
+        )
+        self._fb_thread.start()
+
+    def _stop_feedback_thread(self) -> None:
+        self._fb_stop.set()
+        if self._fb_thread is not None:
+            self._fb_thread.join(timeout=1.0)
+            self._fb_thread = None
+        if self._fb_subscribed and self._can_bus is not None:
+            try:
+                self._can_bus.unsubscribe(self._on_feedback_frame, device_id=-1, cmd_id=0x0A)
+            except Exception:
+                pass
+        self._fb_subscribed = False
+
+    def _feedback_loop(self) -> None:
+        rate_hz = self.config.feedback_rate_hz or self.config.rate_hz
+        period_s = 1.0 / rate_hz
+        pipelined = self._fb_subscribed
+
+        while not self._fb_stop.is_set():
+            t0 = time.monotonic()
+            with self._fb_lock:
+                self._fb_cycle += 1
+                cycle = self._fb_cycle
+
+            if pipelined:
+                can_bus = self._can_bus
+                if can_bus is None:
+                    break
+                for mid in self.config.joint_ids:
+                    try:
+                        can_bus._send_remote(mid, 0x0A)
+                    except Exception as exc:
+                        logger.warning("Failed sending RTR feedback request to %s: %s", hex(mid), exc)
+                # Wait up to period_s for replies from all motors
+                self._fb_stop.wait(timeout=period_s)
+                if self._fb_stop.is_set():
+                    break
+            else:
+                motors = list(self._motors)
+                for idx, motor in enumerate(motors):
+                    if self._fb_stop.is_set():
+                        return
+                    try:
+                        fb = motor.get_feedback(timeout=self.config.read_timeout_s)
+                    except Exception:
+                        fb = None
+                    if fb is not None and len(fb) == 3 and np.isfinite(fb).all():
+                        with self._fb_lock:
+                            self._fb_latest_pos[idx] = float(fb[0])
+                            self._fb_latest_vel[idx] = float(fb[1])
+                            self._fb_latest_torque[idx] = float(fb[2])
+                            self._fb_seen_cycle[idx] = cycle
+                            self._fb_missed[idx] = 0
+                            self._fb_latest_time = time.monotonic()
+
+            trip_reason: str | None = None
+            with self._fb_lock:
+                all_seen = True
+                for idx in range(self.dof):
+                    if self._fb_seen_cycle[idx] < cycle:
+                        self._fb_missed[idx] += 1
+                        all_seen = False
+                        if (
+                            not self._watchdog_tripped
+                            and self._fb_missed[idx] >= self.config.missing_frame_threshold
+                        ):
+                            trip_reason = (
+                                f"Watchdog: joint {self.config.joint_names[idx]} "
+                                f"(id={hex(self.config.joint_ids[idx])}) missed "
+                                f"{self._fb_missed[idx]} consecutive feedback frames "
+                                f"(threshold={self.config.missing_frame_threshold})"
+                            )
+                if all_seen:
+                    self._fb_has_full_frame = True
+                if trip_reason is not None:
+                    self._watchdog_tripped = True
+                    self._fault_reason = trip_reason
+
+            if trip_reason is not None:
+                logger.error("%s — locking all servos into damping mode!", trip_reason)
+                self._enter_damping_all()
+                break
+
+            if not pipelined:
+                elapsed = time.monotonic() - t0
+                remaining = period_s - elapsed
+                if remaining > 0:
+                    self._fb_stop.wait(timeout=remaining)
+
+    def _enter_damping_all(self) -> None:
+        """Immediately lock every motor into zero-velocity damping mode."""
+        motors = list(self._motors)
+        for motor in motors:
+            try:
+                motor.velocity_mode()
+            except Exception as exc:
+                logger.error("Failed setting velocity_mode for damping: %s", exc)
+            set_ilim = getattr(motor, "set_current_limit", None)
+            if callable(set_ilim):
+                try:
+                    set_ilim(self.config.damping_current_limit)
+                except Exception as exc:
+                    logger.error("Failed setting damping current limit: %s", exc)
+            try:
+                motor.set_vel(0.0)
+            except Exception as exc:
+                logger.error("Failed setting vel=0.0 for damping: %s", exc)
+        with self._lock:
+            self._enabled = False
+
+    def enter_damping(self) -> None:
+        """Explicitly lock all servos into zero-velocity damping mode and stop."""
+        with self._lock:
+            self._require_open()
+            self._enter_damping_all()
+
+    def clear_fault(self) -> None:
+        """Reset watchdog fault state and restart continuous feedback if configured."""
+        with self._lock:
+            self._require_open()
+            self._reset_feedback_state()
+            if self.config.continuous_feedback:
+                self._start_feedback_thread()
 
     def _configure_control_mode(self) -> None:
         mode = self.config.control_mode
@@ -312,10 +566,103 @@ class RobodynoArmController:
         if not self.is_open:
             raise RobodynoIOError("Controller is not open; call open() first")
 
+    def _require_healthy(self) -> None:
+        with self._fb_lock:
+            if self._watchdog_tripped:
+                raise RobodynoIOError(self._fault_reason or "Watchdog fault active")
+
+    def _expand_per_joint(self, value: float | ArrayLike, name: str) -> NDArray[np.float64]:
+        arr = np.asarray(value, dtype=np.float64)
+        if arr.ndim == 0:
+            val = float(arr)
+            _validate_positive_finite(val, name)
+            return np.full(self.dof, val, dtype=np.float64)
+        vec = _vector(arr, self.dof, name)
+        for v in vec:
+            _validate_positive_finite(float(v), name)
+        return vec
+
+    def set_vel_limit(self, vel_limit: float | ArrayLike) -> None:
+        """Set hardware velocity limit (rad/s) for all joints (scalar or per-joint)."""
+        with self._lock:
+            self._require_open()
+            if self.config.read_only:
+                raise RobodynoActionError("Cannot set_vel_limit when read_only=True")
+            limits = self._expand_per_joint(vel_limit, "vel_limit")
+            for motor, val in zip(self._motors, limits):
+                motor.set_vel_limit(float(val))
+
+    def set_current_limit(self, current_limit: float | ArrayLike) -> None:
+        """Set hardware current limit (A) for all joints (scalar or per-joint)."""
+        with self._lock:
+            self._require_open()
+            if self.config.read_only:
+                raise RobodynoActionError("Cannot set_current_limit when read_only=True")
+            limits = self._expand_per_joint(current_limit, "current_limit")
+            for motor, val in zip(self._motors, limits):
+                motor.set_current_limit(float(val))
+
+    def set_torque_limit(self, torque_limit: float | ArrayLike) -> None:
+        """Set hardware torque limit (Nm) via current limit using each motor's torque_constant."""
+        with self._lock:
+            self._require_open()
+            if self.config.read_only:
+                raise RobodynoActionError("Cannot set_torque_limit when read_only=True")
+            limits = self._expand_per_joint(torque_limit, "torque_limit")
+            for motor, tau_nm in zip(self._motors, limits):
+                kt = float(getattr(motor, "torque_constant", 1.0))
+                if not math.isfinite(kt) or kt <= 0:
+                    raise RobodynoActionError(f"Invalid torque_constant {kt!r} on motor")
+                motor.set_current_limit(float(tau_nm) / kt)
+
+    def set_kp_kd(
+        self,
+        kp: float | ArrayLike,
+        kd: float | ArrayLike,
+        *,
+        ki: float | ArrayLike | None = None,
+    ) -> None:
+        """Set motor inner-loop PID gains via SET_PID(pos_kp=kp, vel_kp=kd, vel_ki=ki).
+
+        Note: Robodyno firmware exposes cascaded ``(pos_kp, vel_kp, vel_ki)`` rather than
+        a separate ``pos_kd``; ``vel_kp`` acts as the damping gain (``kd``). If ``ki`` is
+        omitted, each motor's existing ``vel_ki`` is preserved via ``get_pid()`` (else 0.0).
+        """
+        with self._lock:
+            self._require_open()
+            if self.config.read_only:
+                raise RobodynoActionError("Cannot set_kp_kd when read_only=True")
+            kp_vec = self._expand_per_joint(kp, "kp")
+            kd_vec = self._expand_per_joint(kd, "kd")
+            if ki is None:
+                ki_vec = np.zeros(self.dof, dtype=np.float64)
+                for idx, motor in enumerate(self._motors):
+                    get_pid = getattr(motor, "get_pid", None)
+                    if callable(get_pid):
+                        try:
+                            cur = get_pid(timeout=self.config.read_timeout_s)
+                        except Exception:
+                            cur = None
+                        if cur is not None and len(cur) == 3 and math.isfinite(cur[2]):
+                            ki_vec[idx] = float(cur[2])
+            else:
+                ki_arr = np.asarray(ki, dtype=np.float64)
+                if ki_arr.ndim == 0:
+                    _validate_non_negative_finite(float(ki_arr), "ki")
+                    ki_vec = np.full(self.dof, float(ki_arr), dtype=np.float64)
+                else:
+                    ki_vec = _vector(ki_arr, self.dof, "ki")
+                    for v in ki_vec:
+                        _validate_non_negative_finite(float(v), "ki")
+
+            for motor, p_gain, d_gain, i_gain in zip(self._motors, kp_vec, kd_vec, ki_vec):
+                motor.set_pid(float(p_gain), float(d_gain), float(i_gain))
+
     def enable(self) -> None:
         """Enable all joint motors."""
         with self._lock:
             self._require_open()
+            self._require_healthy()
             if self.config.read_only:
                 raise RobodynoActionError("Cannot enable motors when read_only=True")
             for motor in self._motors:
@@ -350,13 +697,59 @@ class RobodynoArmController:
                 motor.clear_errors()
 
     def read_observation(self) -> RobodynoObservation:
-        """Read current position, velocity, and torque from every joint motor."""
+        """Return latest joint telemetry from continuous background acquisition (or poll if disabled)."""
         with self._lock:
             self._require_open()
+            self._require_healthy()
+            if self.config.continuous_feedback and self._fb_thread is not None:
+                # Wait briefly for the first full frame right after open()
+                deadline = time.monotonic() + max(self.config.read_timeout_s, 0.05)
+                while time.monotonic() < deadline:
+                    with self._fb_lock:
+                        if self._watchdog_tripped:
+                            raise RobodynoIOError(self._fault_reason or "Watchdog fault active")
+                        if self._fb_has_full_frame:
+                            break
+                    time.sleep(0.002)
+
+                with self._fb_lock:
+                    if self._watchdog_tripped:
+                        raise RobodynoIOError(self._fault_reason or "Watchdog fault active")
+                    if not self._fb_has_full_frame:
+                        missing = [
+                            self.config.joint_names[i]
+                            for i in range(self.dof)
+                            if self._fb_seen_cycle[i] < 0
+                        ]
+                        raise RobodynoIOError(
+                            f"Timed out waiting for initial feedback from joints: {missing}"
+                        )
+                    positions = self._fb_latest_pos + self._abs_offset
+                    velocities = self._fb_latest_vel.copy()
+                    torques = self._fb_latest_torque.copy()
+                    ts = self._fb_latest_time or time.monotonic()
+
+                temps: NDArray[np.float64] | None = None
+                if self.config.read_temperature:
+                    temps = np.empty(self.dof, dtype=np.float64)
+                    for idx, motor in enumerate(self._motors):
+                        temp = motor.get_temperature(timeout=self.config.read_timeout_s)
+                        temps[idx] = float(temp) if temp is not None and math.isfinite(temp) else math.nan
+
+                self._sequence += 1
+                return RobodynoObservation(
+                    timestamp_s=ts,
+                    sequence=self._sequence,
+                    joint_position=_snapshot(positions),
+                    joint_velocity=_snapshot(velocities),
+                    joint_torque=_snapshot(torques),
+                    motor_temperature=_snapshot(temps) if temps is not None else None,
+                )
+
             positions = np.empty(self.dof, dtype=np.float64)
             velocities = np.empty(self.dof, dtype=np.float64)
             torques = np.empty(self.dof, dtype=np.float64)
-            temps: NDArray[np.float64] | None = (
+            temps = (
                 np.empty(self.dof, dtype=np.float64) if self.config.read_temperature else None
             )
 
@@ -372,6 +765,7 @@ class RobodynoArmController:
                         f"Invalid feedback from joint {self.config.joint_names[idx]}: {feedback!r}"
                     )
                 positions[idx], velocities[idx], torques[idx] = feedback
+                positions[idx] += self._abs_offset[idx]
 
                 if temps is not None:
                     temp = motor.get_temperature(timeout=self.config.read_timeout_s)
@@ -410,16 +804,17 @@ class RobodynoArmController:
         """Validate/clip a joint command, write it to the motors, and return an observation."""
         with self._lock:
             self._require_open()
+            self._require_healthy()
             if self.config.read_only:
                 raise RobodynoActionError("Cannot send commands when read_only=True")
             raw = _vector(command, self.dof, "command")
             bounded = self._bound_command(raw)
             mode = self.config.control_mode
             try:
-                for motor, val in zip(self._motors, bounded):
+                for idx, (motor, val) in enumerate(zip(self._motors, bounded)):
                     scalar = float(val)
                     if mode in ("position", "position_filter", "position_track"):
-                        motor.set_pos(scalar)
+                        motor.set_pos(scalar - float(self._abs_offset[idx]))
                     elif mode == "velocity":
                         motor.set_vel(scalar)
                     else:
@@ -547,8 +942,9 @@ class RobodynoArmController:
             return obs
 
     def close(self) -> None:
-        """Optionally disable motors and disconnect the CAN bus."""
+        """Stop feedback thread, optionally disable motors, and disconnect the CAN bus."""
         with self._lock:
+            self._stop_feedback_thread()
             if self.config.disable_on_close and self._motors:
                 for motor in self._motors:
                     try:

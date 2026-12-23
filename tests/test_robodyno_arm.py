@@ -65,6 +65,21 @@ class FakeMotor:
         self.commands.append(("torque", torque))
         self.torque = torque
 
+    def set_vel_limit(self, vel_lim: float) -> None:
+        self.commands.append(("vel_limit", vel_lim))
+
+    def set_current_limit(self, current_lim: float) -> None:
+        self.commands.append(("current_limit", current_lim))
+
+    def set_pid(self, pos_kp: float, vel_kp: float, vel_ki: float) -> None:
+        self.commands.append(("pid", (pos_kp, vel_kp, vel_ki)))
+
+    def get_pid(self, timeout: float | None = None):
+        return (10.0, 0.5, 0.02)
+
+    def get_abs_pos(self, timeout: float | None = None):
+        return self.pos + 5.0
+
     def get_feedback(self, timeout: float | None = None):
         if self.timeout_next:
             return None
@@ -109,14 +124,16 @@ def test_config_validation():
 
 def test_controller_lifecycle_and_observation():
     factory, created = make_factory([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
-    cfg = RobodynoArmConfig(read_temperature=True, disable_on_close=True)
+    cfg = RobodynoArmConfig(
+        read_temperature=True, disable_on_close=True, continuous_feedback=False
+    )
     with RobodynoArmController(cfg, transport_factory=factory) as ctrl:
         assert ctrl.is_open
         ctrl.enable()
         assert ctrl.is_enabled
         obs = ctrl.read_observation()
         assert obs.sequence == 1
-        assert np.allclose(obs.joint_position, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+        assert np.allclose(obs.joint_position, [5.1, 5.2, 5.3, 5.4, 5.5, 5.6])
         assert obs.motor_temperature is not None
         assert np.allclose(obs.motor_temperature, 35.0)
         with pytest.raises(ValueError):
@@ -129,7 +146,8 @@ def test_controller_lifecycle_and_observation():
 def test_controller_clipping_and_read_only():
     factory, _ = make_factory()
     ctrl = RobodynoArmController(
-        RobodynoArmConfig(clip_actions=True), transport_factory=factory
+        RobodynoArmConfig(clip_actions=True, continuous_feedback=False),
+        transport_factory=factory,
     ).open()
     ctrl.enable()
     obs = ctrl.send_command([10.0, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -137,7 +155,8 @@ def test_controller_clipping_and_read_only():
     ctrl.close()
 
     ro_ctrl = RobodynoArmController(
-        RobodynoArmConfig(read_only=True), transport_factory=factory
+        RobodynoArmConfig(read_only=True, continuous_feedback=False),
+        transport_factory=factory,
     ).open()
     with pytest.raises(RobodynoActionError):
         ro_ctrl.enable()
@@ -148,7 +167,9 @@ def test_controller_clipping_and_read_only():
 
 def test_controller_timeout_raises_io_error():
     factory, created = make_factory()
-    ctrl = RobodynoArmController(transport_factory=factory).open()
+    ctrl = RobodynoArmController(
+        RobodynoArmConfig(continuous_feedback=False), transport_factory=factory
+    ).open()
     created["motors"][2].timeout_next = True
     with pytest.raises(RobodynoIOError):
         ctrl.read_observation()
@@ -162,6 +183,7 @@ def test_rl_env_reset_and_step_delta_position():
         action_scale=0.1,
         rate_hz=100.0,
         max_episode_steps=3,
+        continuous_feedback=False,
     )
     sleeps: list[float] = []
     env = RobodynoArmEnv(
@@ -191,7 +213,11 @@ def test_rl_env_reset_and_step_delta_position():
 def test_save_unload_ramps_torque_and_disables():
     factory, created = make_factory([0.0] * 6)
     ctrl = RobodynoArmController(
-        RobodynoArmConfig(control_mode="position_filter", filter_bandwidth_hz=20.0),
+        RobodynoArmConfig(
+            control_mode="position_filter",
+            filter_bandwidth_hz=20.0,
+            continuous_feedback=False,
+        ),
         transport_factory=factory,
     ).open()
     ctrl.enable()
@@ -217,7 +243,9 @@ def test_save_unload_ramps_torque_and_disables():
 
 def test_save_unload_already_low_torque_and_read_only():
     factory, created = make_factory([0.0] * 6)
-    ctrl = RobodynoArmController(transport_factory=factory).open()
+    ctrl = RobodynoArmController(
+        RobodynoArmConfig(continuous_feedback=False), transport_factory=factory
+    ).open()
     ctrl.enable()
     for motor in created["motors"]:
         motor.torque = 0.02
@@ -230,8 +258,111 @@ def test_save_unload_already_low_torque_and_read_only():
     ctrl.close()
 
     ro_ctrl = RobodynoArmController(
-        RobodynoArmConfig(read_only=True), transport_factory=factory
+        RobodynoArmConfig(read_only=True, continuous_feedback=False),
+        transport_factory=factory,
     ).open()
     with pytest.raises(RobodynoActionError):
         ro_ctrl.save_unload()
     ro_ctrl.close()
+
+
+def test_continuous_feedback_watchdog_locks_all_into_damping():
+    import time
+
+    factory, created = make_factory([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+    cfg = RobodynoArmConfig(
+        feedback_rate_hz=100.0,
+        missing_frame_threshold=3,
+        damping_current_limit=4.5,
+        read_timeout_s=0.1,
+    )
+    with RobodynoArmController(cfg, transport_factory=factory) as ctrl:
+        ctrl.enable()
+        obs = ctrl.read_observation()
+        assert np.allclose(obs.joint_position, [5.1, 5.2, 5.3, 5.4, 5.5, 5.6])
+        assert not ctrl.watchdog_tripped
+
+        # Simulate one servo dropping offline
+        created["motors"][2].timeout_next = True
+        deadline = time.monotonic() + 1.0
+        while not ctrl.watchdog_tripped and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+        assert ctrl.watchdog_tripped
+        assert not ctrl.is_enabled
+        assert "j3" in (ctrl.fault_reason or "")
+        for m in created["motors"]:
+            assert m.mode == ("velocity",)
+            assert ("current_limit", 4.5) in m.commands
+            assert ("vel", 0.0) in m.commands
+
+        with pytest.raises(RobodynoIOError):
+            ctrl.send_command([0.0] * 6)
+        with pytest.raises(RobodynoIOError):
+            ctrl.enable()
+
+
+def test_pipelined_rtr_feedback_and_abs_offset_anchoring():
+    import struct
+
+    class PipelinedBus:
+        def __init__(self, motors):
+            self.motors = {m.id: m for m in motors}
+            self.callbacks = []
+            self.rtr_sent = []
+            self.disconnected = False
+
+        def subscribe(self, cb, device_id=-1, cmd_id=-1):
+            self.callbacks.append((cb, device_id, cmd_id))
+
+        def unsubscribe(self, cb, device_id=-1, cmd_id=-1):
+            self.callbacks = [c for c in self.callbacks if c[0] != cb]
+
+        def _send_remote(self, device_id, cmd_id):
+            self.rtr_sent.append((device_id, cmd_id))
+            m = self.motors[device_id]
+            data = struct.pack("<fee", m.pos, m.vel, m.torque)
+            for cb, d_id, c_id in list(self.callbacks):
+                if (d_id in (-1, device_id)) and (c_id in (-1, cmd_id)):
+                    cb(data, 0.0, device_id, cmd_id)
+
+        def disconnect(self):
+            self.disconnected = True
+
+    created = {}
+
+    def factory(joint_ids, can_channel):
+        motors = [FakeMotor(mid, float(i) * 0.1) for i, mid in enumerate(joint_ids)]
+        bus = PipelinedBus(motors)
+        created["bus"] = bus
+        created["motors"] = motors
+        return bus, motors
+
+    cfg = RobodynoArmConfig(feedback_rate_hz=100.0, read_timeout_s=0.1)
+    with RobodynoArmController(cfg, transport_factory=factory) as ctrl:
+        obs = ctrl.read_observation()
+        # FakeMotor.get_abs_pos returns pos + 5.0, so anchored obs = pos + 5.0
+        assert np.allclose(obs.joint_position, [5.0, 5.1, 5.2, 5.3, 5.4, 5.5])
+        assert len(created["bus"].rtr_sent) >= 6
+        assert all(cmd_id == 0x0A for _, cmd_id in created["bus"].rtr_sent)
+
+
+def test_limits_and_kp_kd_apis():
+    factory, created = make_factory([0.0] * 6)
+    with RobodynoArmController(
+        RobodynoArmConfig(continuous_feedback=False), transport_factory=factory
+    ) as ctrl:
+        for m in created["motors"]:
+            m.torque_constant = 2.0
+
+        ctrl.set_vel_limit(1.2)
+        ctrl.set_torque_limit(6.0)
+        ctrl.set_kp_kd(12.0, 0.8)  # preserves get_pid()[2] == 0.02
+
+        for m in created["motors"]:
+            assert ("vel_limit", 1.2) in m.commands
+            assert ("current_limit", 3.0) in m.commands  # 6.0 Nm / 2.0 Nm/A
+            assert ("pid", (12.0, 0.8, 0.02)) in m.commands
+
+        ctrl.set_kp_kd([1, 2, 3, 4, 5, 6], 0.4, ki=0.0)
+        assert ("pid", (3.0, 0.4, 0.0)) in created["motors"][2].commands
