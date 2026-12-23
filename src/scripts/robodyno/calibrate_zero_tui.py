@@ -257,10 +257,24 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 if not math.isfinite(cur):
                     status_msg = f"Failed to read abs_pos for j{selected+1} ({hex(mid)})."
                     continue
-                if _confirm(stdscr, f"Save j{selected+1} ({hex(mid)}) abs_pos={cur:+.4f}, dir={dirs[selected]:+d} to {out_path}?"):
-                    offsets[selected] = cur
+                if _confirm(
+                    stdscr,
+                    f"j{selected+1} ({hex(mid)}) INIT_ABS_POS(0) + save flash (will stop motor) & update {out_path}?",
+                ):
+                    m = motors[selected]
+                    m.init_abs_pos(0.0)
+                    time.sleep(0.05)
+                    m.save()
+                    enabled = False
+                    new_abs = _read_abs_positions([m])[0]
+                    save_val = new_abs if math.isfinite(new_abs) else 0.0
+                    offsets[selected] = save_val
+                    targets[selected] = save_val
                     _save_calibration_yaml(out_path, args.channel, joint_ids, offsets, dirs)
-                    status_msg = f"Saved j{selected+1} ({hex(mid)}) offset={cur:+.4f}, dir={dirs[selected]:+d} to {out_path}"
+                    status_msg = (
+                        f"j{selected+1} ({hex(mid)}): INIT_ABS_POS(0)+saved flash; "
+                        f"new abs={save_val:+.4f}, yaml updated."
+                    )
                 else:
                     status_msg = "Zero save cancelled."
             elif ch == ord("Z"):
@@ -268,10 +282,23 @@ def _run_tui(stdscr, args: argparse.Namespace) -> None:
                 if any(not math.isfinite(v) for v in cur):
                     status_msg = "Failed to read abs_pos from all joints."
                     continue
-                if _confirm(stdscr, f"Save ALL joints current abs_pos + dirs to {out_path}?"):
-                    offsets = cur
+                if _confirm(
+                    stdscr,
+                    f"ALL joints INIT_ABS_POS(0) + save flash (will stop motors) & update {out_path}?",
+                ):
+                    for m in motors:
+                        m.init_abs_pos(0.0)
+                    time.sleep(0.05)
+                    for m in motors:
+                        m.save()
+                    enabled = False
+                    new_abs_all = _read_abs_positions(motors)
+                    for i, v in enumerate(new_abs_all):
+                        save_val = v if math.isfinite(v) else 0.0
+                        offsets[i] = save_val
+                        targets[i] = save_val
                     _save_calibration_yaml(out_path, args.channel, joint_ids, offsets, dirs)
-                    status_msg = f"Saved ALL {len(joint_ids)} offsets & dirs to {out_path}"
+                    status_msg = f"ALL {len(joint_ids)} joints: INIT_ABS_POS(0)+saved flash; yaml updated."
                 else:
                     status_msg = "Zero save cancelled."
     finally:
