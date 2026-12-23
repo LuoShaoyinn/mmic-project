@@ -57,6 +57,10 @@ class FakeMotor:
         self.commands.append(("pos", pos))
         self.pos = pos
 
+    def set_abs_pos(self, pos: float, vel_ff: float = 0.0, torque_ff: float = 0.0) -> None:
+        self.commands.append(("abs_pos", pos))
+        self.pos = pos - 5.0
+
     def set_vel(self, vel: float, torque_ff: float = 0.0) -> None:
         self.commands.append(("vel", vel))
         self.vel = vel
@@ -420,10 +424,11 @@ def test_calibration_double_offset_roundtrip(tmp_path, monkeypatch):
         assert np.allclose(obs.joint_velocity, [0.5, -0.5, 0.5, -0.5, 0.5, -0.5])
         assert np.allclose(obs.joint_torque, [1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
 
-        # Command calibrated q = [0, 0, 0, 0, 0, 0] -> motor should receive zero_abs_pos - abs_offset
+        # Command calibrated q = [0, 0, 0, 0, 0, 0] -> motor receives SET_ABS_POS(zero_abs_pos)
         obs_zero = ctrl.send_command([0.0] * 6)
         assert np.allclose(obs_zero.joint_position, 0.0)
         assert np.allclose(
-            [m.pos for m in created["motors"]],
-            [0.1, -0.1, 0.0, 0.2, -0.2, 0.0],
+            [m.commands[-1][1] for m in created["motors"]],
+            [5.1, 4.9, 5.0, 5.2, 4.8, 5.0],
         )
+        assert all(m.commands[-1][0] == "abs_pos" for m in created["motors"])
