@@ -29,6 +29,18 @@ it is skipped and reported. If the start angles are outside the URDF limits, the
 stops before anything moves, because the absolute positions or the calibration are
 wrong.
 
+## Previewing the motion
+
+`src/scripts/throw/sysid_preview.py` plays the same excitations in MuJoCo and writes a
+video, a picture of every joint's extreme poses and `stats.json` to
+`run-logs/sysid_preview/<timestamp>/`. It accepts the same options as
+`sysid_record.py`, so preview any changed settings first. The video shows the commanded
+motion. `stats.json` also compares the torque each test needs with the torque available
+at `--current-limit`.
+
+With the defaults, J2 needs more torque than it has in the 3, 5 and 7 rad/s fast moves
+and in the upper part of the chirp, so it may swing well past the commanded range.
+
 ## Running it on the arm PC
 
 Use the same Python environment as `tcp_teleop_tui.py`, which needs `numpy` and
