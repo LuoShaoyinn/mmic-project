@@ -109,6 +109,21 @@ def build_throw_model(
     floor.material = "grid_mat"
     floor.friction = [0.6, 0.005, 0.0001]
 
+    # World frame axes at origin (+X red, +Y green, +Z blue, 0.35 m long, visual only)
+    for axis_name, fromto, rgba in (
+        ("world_axis_x", [0.0, 0.0, 0.005, 0.35, 0.0, 0.005], [0.95, 0.15, 0.15, 1.0]),
+        ("world_axis_y", [0.0, 0.0, 0.005, 0.0, 0.35, 0.005], [0.15, 0.85, 0.15, 1.0]),
+        ("world_axis_z", [0.0, 0.0, 0.005, 0.0, 0.0, 0.355], [0.15, 0.35, 0.95, 1.0]),
+    ):
+        ax = spec.worldbody.add_geom()
+        ax.name = axis_name
+        ax.type = mujoco.mjtGeom.mjGEOM_CAPSULE
+        ax.fromto = fromto
+        ax.size = [0.008, 0.0, 0.0]
+        ax.rgba = rgba
+        ax.contype = 0
+        ax.conaffinity = 0
+
     # Visual target marker (no collision)
     tgt = spec.worldbody.add_geom()
     tgt.name = "target_marker"

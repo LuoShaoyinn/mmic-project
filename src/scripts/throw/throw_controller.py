@@ -194,8 +194,8 @@ class TraditionalThrowController:
         t_brake = max(0.06, max_dq / brake_acc)
         q_brake_end = q_release + 0.5 * dq_release * t_brake
 
-        t_windup = 1.0
-        t_hold = 0.20
+        t_windup = 3.0
+        t_hold = 0.50
 
         return ThrowPlan(
             psi=psi,
