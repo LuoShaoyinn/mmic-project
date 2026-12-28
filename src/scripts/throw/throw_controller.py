@@ -1,5 +1,6 @@
 """Traditional (analytical ballistic + inverse-kinematics/Jacobian) ball-throwing controller.
 
+Pure-NumPy FK and Jacobian parsed directly from the URDF (no MuJoCo required on hardware).
 Uses only the task observations:
     obs = (qpos, qvel, qtor, target_position, ball_mass)
 """
@@ -8,18 +9,89 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import xml.etree.ElementTree as ET
 import numpy as np
-import mujoco
 
-from scripts.throw.ball_throw_env import (
-    ARMATURE,
-    JOINT_NAMES,
-    SPOON_URDF,
-    SPOON_BALL_OFFSET_LINK6,
-    ThrowObs,
-)
-
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SPOON_URDF = REPO_ROOT / "assets" / "robodyno_arm" / "robodyno_arm_spoon.urdf"
+JOINT_NAMES = ("j1", "j2", "j3", "j4", "j5", "j6")
+SPOON_BALL_OFFSET_LINK6 = np.array([0.0, 0.0, 0.241], dtype=float)
 G = 9.81
+
+
+@dataclass
+class ThrowObs:
+    qpos: np.ndarray            # (6,) joint positions [rad]
+    qvel: np.ndarray            # (6,) joint velocities [rad/s]
+    qtor: np.ndarray            # (6,) applied joint torques [Nm]
+    target_position: np.ndarray # (3,) target [x, y, z] in world frame [m]
+    ball_mass: float            # ball mass [kg]
+
+
+def _rpy_to_mat(rpy: np.ndarray) -> np.ndarray:
+    r, p, y = float(rpy[0]), float(rpy[1]), float(rpy[2])
+    cr, sr = np.cos(r), np.sin(r)
+    cp, sp = np.cos(p), np.sin(p)
+    cy, sy = np.cos(y), np.sin(y)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp,     cp * sr,                cp * cr],
+    ], dtype=np.float64)
+
+
+def _axis_angle_mat(axis: np.ndarray, angle: float) -> np.ndarray:
+    a = np.asarray(axis, dtype=np.float64)
+    a = a / max(np.linalg.norm(a), 1e-12)
+    x, y, z = a
+    c, s = np.cos(angle), np.sin(angle)
+    C = 1.0 - c
+    return np.array([
+        [c + x * x * C,     x * y * C - z * s, x * z * C + y * s],
+        [y * x * C + z * s, c + y * y * C,     y * z * C - x * s],
+        [z * x * C - y * s, z * y * C + x * s, c + z * z * C],
+    ], dtype=np.float64)
+
+
+class _PureUrdfKinematics:
+    """Lightweight pure-NumPy 6-DOF serial FK and linear Jacobian for spoon_ball."""
+
+    def __init__(self, urdf_path: Path = SPOON_URDF):
+        root = ET.parse(urdf_path).getroot()
+        joints_by_name = {j.attrib["name"]: j for j in root.findall("joint")}
+        self.origins_xyz: list[np.ndarray] = []
+        self.origins_R: list[np.ndarray] = []
+        self.axes: list[np.ndarray] = []
+        for name in JOINT_NAMES:
+            j = joints_by_name[name]
+            orig = j.find("origin")
+            xyz = np.fromstring(orig.attrib.get("xyz", "0 0 0"), sep=" ") if orig is not None else np.zeros(3)
+            rpy = np.fromstring(orig.attrib.get("rpy", "0 0 0"), sep=" ") if orig is not None else np.zeros(3)
+            ax_el = j.find("axis")
+            axis = np.fromstring(ax_el.attrib.get("xyz", "0 0 1"), sep=" ") if ax_el is not None else np.array([0.0, 0.0, 1.0])
+            self.origins_xyz.append(xyz)
+            self.origins_R.append(_rpy_to_mat(rpy))
+            self.axes.append(axis / max(np.linalg.norm(axis), 1e-12))
+
+    def fk_and_jac(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return (spoon_ball_pos (3,), linear_jacobian (3, 6)) in world frame."""
+        p = np.zeros(3, dtype=np.float64)
+        R = np.eye(3, dtype=np.float64)
+        j_origins = []
+        j_axes_world = []
+
+        for i in range(6):
+            p = p + R @ self.origins_xyz[i]
+            R = R @ self.origins_R[i]
+            j_origins.append(p.copy())
+            j_axes_world.append((R @ self.axes[i]).copy())
+            R = R @ _axis_angle_mat(self.axes[i], float(q[i]))
+
+        p_ball = p + R @ SPOON_BALL_OFFSET_LINK6
+        J = np.zeros((3, 6), dtype=np.float64)
+        for i in range(6):
+            J[:, i] = np.cross(j_axes_world[i], p_ball - j_origins[i])
+        return p_ball, J
 
 
 @dataclass
@@ -43,30 +115,17 @@ class TraditionalThrowController:
     """Analytical ballistic planner + joint-space swing-and-brake controller."""
 
     def __init__(self, urdf_path: Path = SPOON_URDF, speed_gain: float = 1.0):
-        # Internal kinematic + dynamic model (for FK, Jacobian, and inverse dynamics)
-        spec = mujoco.MjSpec.from_file(str(urdf_path))
-        for jname, arm in zip(JOINT_NAMES, ARMATURE):
-            spec.joint(jname).armature = float(arm)
-        link6 = spec.body("link6")
-        site = link6.add_site()
-        site.name = "spoon_ball"
-        site.pos = SPOON_BALL_OFFSET_LINK6.tolist()
-        self._model = spec.compile()
-        self._data = mujoco.MjData(self._model)
-        self._site_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SITE, "spoon_ball")
+        self.urdf_path = Path(urdf_path)
+        self._kin = _PureUrdfKinematics(self.urdf_path)
         self.speed_gain = float(speed_gain)
         self._plan: ThrowPlan | None = None
         self._last_target: np.ndarray | None = None
+        self._mj_model = None
+        self._mj_data = None
 
     def fk_and_jac(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return (spoon_ball_pos (3,), linear_jacobian (3, 6)) at joint config q."""
-        self._data.qpos[:6] = q
-        self._data.qvel[:6] = 0.0
-        mujoco.mj_forward(self._model, self._data)
-        pos = self._data.site_xpos[self._site_id].copy()
-        jacp = np.zeros((3, self._model.nv), dtype=float)
-        mujoco.mj_jacSite(self._model, self._data, jacp, None, self._site_id)
-        return pos, jacp[:, :6].copy()
+        return self._kin.fk_and_jac(q)
 
     def plan(self, target_position: np.ndarray, ball_mass: float) -> ThrowPlan:
         """Compute an analytical throw plan for target_position."""
@@ -74,8 +133,8 @@ class TraditionalThrowController:
 
         # Coordinated planar swing: pure j2 forward, j3 = 0.25, j4 = -0.80 (rigid wrist, zero whip).
         # With q4 = -0.80:
-        #   - At q_windup (q2 <= 1.35): bowl tilt = 1.35 - 0.25 - 0.80 = +17 deg (ball stays locked even under accel!)
-        #   - At q_release (q2 = 0.85): bowl tilt = -11.5 deg, launch elevation theta_r ~ 38 deg!
+        #   - At q_windup (q2 <= 1.55): bowl tilt <= 28.6 deg (ball stays locked even under accel!)
+        #   - At q_release (q2 = 0.85): bowl tilt = -11.5 deg, launch elevation theta_r ~ 33.3 deg!
         swing_dir = np.array([0.0, -1.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
 
         q2_rel = 0.85
@@ -129,7 +188,7 @@ class TraditionalThrowController:
             t_swing *= scale
             q_windup = q_release - 0.5 * dq_release * t_swing
 
-        # Braking phase: decelerate rapidly at ~30 rad/s^2 so ball flies out of bowl
+        # Braking phase: decelerate rapidly at ~35 rad/s^2 so ball flies out of bowl
         max_dq = float(np.max(np.abs(dq_release)))
         brake_acc = 35.0  # rad/s^2
         t_brake = max(0.06, max_dq / brake_acc)
@@ -178,7 +237,7 @@ class TraditionalThrowController:
         t4 = t3 + p.t_brake
 
         if t < t1:
-            # Phase 1: smooth wind-up to q_windup (bowl stays within 40 deg of level)
+            # Phase 1: smooth wind-up to q_windup (bowl stays within 28.6 deg of level)
             s, ds = self._min_jerk(t / t1)
             q_des = q0 + s * (p.q_windup - q0)
             dq_des = (ds / t1) * (p.q_windup - q0)
@@ -211,14 +270,23 @@ class TraditionalThrowController:
         return q_des, dq_des, ddq_des
 
     def compute_torque(self, obs: ThrowObs, t: float, q0: np.ndarray | None = None) -> np.ndarray:
-        """Computed-torque (inverse dynamics + PD) controller using only obs."""
+        """Computed-torque (inverse dynamics + PD) controller for MuJoCo simulation."""
+        import mujoco
+        from scripts.throw.ball_throw_env import ARMATURE
+
+        if self._mj_model is None:
+            spec = mujoco.MjSpec.from_file(str(self.urdf_path))
+            for jname, arm in zip(JOINT_NAMES, ARMATURE):
+                spec.joint(jname).armature = float(arm)
+            self._mj_model = spec.compile()
+            self._mj_data = mujoco.MjData(self._mj_model)
+
         q_des, dq_des, ddq_des = self.act(obs, t, q0=q0)
         kp = np.array([120.0, 160.0, 140.0, 80.0, 20.0, 20.0])
         kd = np.array([8.0, 10.0, 8.0, 5.0, 0.6, 0.6])
         ddq_cmd = ddq_des + kp * (q_des - obs.qpos) + kd * (dq_des - obs.qvel)
-        # Inverse dynamics on internal model (using only obs.qpos, obs.qvel)
-        self._data.qpos[:6] = obs.qpos
-        self._data.qvel[:6] = obs.qvel
-        self._data.qacc[:6] = ddq_cmd
-        mujoco.mj_inverse(self._model, self._data)
-        return self._data.qfrc_inverse[:6].copy()
+        self._mj_data.qpos[:6] = obs.qpos
+        self._mj_data.qvel[:6] = obs.qvel
+        self._mj_data.qacc[:6] = ddq_cmd
+        mujoco.mj_inverse(self._mj_model, self._mj_data)
+        return self._mj_data.qfrc_inverse[:6].copy()

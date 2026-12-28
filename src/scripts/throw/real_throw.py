@@ -21,8 +21,7 @@ import time
 import numpy as np
 
 from mmic_project.hardware import RobodynoArmConfig, RobodynoArmController
-from scripts.throw.ball_throw_env import ThrowObs
-from scripts.throw.throw_controller import TraditionalThrowController
+from scripts.throw.throw_controller import ThrowObs, TraditionalThrowController
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CALIBRATION = Path.home() / "calibration.yaml"
@@ -164,7 +163,8 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Execute ball throw on the physical Robodyno arm.")
     p.add_argument("--target", type=float, nargs=3, default=[0.80, 0.00, 0.02],
                    metavar=("X", "Y", "Z"), help="Target position [m] in robot base frame (default: 0.80 0.00 0.02)")
-    p.add_argument("--ball-mass", type=float, default=0.0027, help="Ball mass in kg (default: 0.0027)")
+    p.add_argument("--ball_mass", "--ball-mass", dest="ball_mass", type=float, default=0.0027,
+                   help="Ball mass in kg (default: 0.0027)")
     p.add_argument("--speed-gain", type=float, default=1.0, help="Launch speed trim multiplier (default: 1.0)")
     p.add_argument("--channel", default=None, help="SocketCAN channel (default: robodyno default)")
     p.add_argument("--calibration", type=Path, default=DEFAULT_CALIBRATION, help="Calibration YAML path")
