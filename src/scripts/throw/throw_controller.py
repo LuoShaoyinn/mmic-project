@@ -131,15 +131,13 @@ class TraditionalThrowController:
         """Compute an analytical throw plan for target_position."""
         target = np.asarray(target_position, dtype=float)
 
-        # Coordinated planar swing: pure j2 forward, j3 = 0.25, j4 = -0.80 (rigid wrist, zero whip).
-        # With q4 = -0.80:
-        #   - At q_windup (q2 <= 1.55): bowl tilt <= 28.6 deg (ball stays locked even under accel!)
-        #   - At q_release (q2 = 0.85): bowl tilt = -11.5 deg, launch elevation theta_r ~ 33.3 deg!
-        swing_dir = np.array([0.0, -1.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
+        # Coordinated j2 + j3 forward swing (j4 fixed -> zero wrist whip):
+        # j2 axis = -Y (neg = fwd), j3 axis = +Y (pos = fwd), both stay <= 3.7 rad/s!
+        swing_dir = np.array([0.0, -1.0, 1.0, 0.0, 0.0, 0.0], dtype=float)
 
         q2_rel = 0.85
-        q3_rel = 0.25
-        q4_rel = -0.80
+        q3_rel = 0.35
+        q4_rel = -0.95
 
         # Compute local release position and tangent velocity at j1 = 0
         q_local = np.array([0.0, q2_rel, q3_rel, q4_rel, 0.0, 0.0])
@@ -173,18 +171,24 @@ class TraditionalThrowController:
             raise ValueError(f"Target {target} unreachable with launch angle {np.rad2deg(theta_r):.1f} deg")
         v0 = float(np.sqrt(G * (d_horiz ** 2) / denom)) * self.speed_gain
 
-        # Scale swing_dir so ||J_rel @ dq_release|| == v0
+        # Scale swing_dir so ||J_rel @ dq_release|| == v0, respecting the 3.85 rad/s motor ceiling
         v_per_omega = J_rel @ swing_dir
         omega = v0 / float(np.linalg.norm(v_per_omega))
+        max_joint_vel = 3.70  # stay safely under real 3.85 rad/s ceiling
+        peak_dir = float(np.max(np.abs(swing_dir)))
+        if omega * peak_dir > max_joint_vel:
+            omega = max_joint_vel / peak_dir
         dq_release = omega * swing_dir
         v_release = J_rel @ dq_release
 
-        # Wind-up pose: back up j2 up to 1.55 rad (bowl tilt <= 28.6 deg, 0.70 rad swing arc)
-        max_q2_windup = 1.55
-        t_swing = 0.40
+        # Wind-up pose: back up along -dq_release while keeping bowl tilt (q2 - q3 + q4) <= 0.50 rad (28.6 deg)
+        t_swing = 0.36
         q_windup = q_release - 0.5 * dq_release * t_swing
-        if q_windup[1] > max_q2_windup:
-            scale = (max_q2_windup - q_release[1]) / max(q_windup[1] - q_release[1], 1e-6)
+        tilt_rel = q_release[1] - q_release[2] + q_release[3]
+        tilt_w = q_windup[1] - q_windup[2] + q_windup[3]
+        max_tilt = 0.55  # 31.5 deg
+        if tilt_w > max_tilt:
+            scale = (max_tilt - tilt_rel) / max(tilt_w - tilt_rel, 1e-6)
             t_swing *= scale
             q_windup = q_release - 0.5 * dq_release * t_swing
 

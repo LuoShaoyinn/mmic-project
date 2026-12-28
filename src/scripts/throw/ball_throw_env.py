@@ -12,7 +12,8 @@ SPOON_URDF = REPO_ROOT / "assets" / "robodyno_arm" / "robodyno_arm_spoon.urdf"
 
 JOINT_NAMES = ("j1", "j2", "j3", "j4", "j5", "j6")
 EFFORT_LIMITS = np.array([13.38, 13.38, 13.38, 13.38, 3.10, 3.10], dtype=float)
-VEL_LIMITS = np.array([5.97, 5.97, 5.97, 5.97, 25.76, 25.76], dtype=float)
+# Measured real-hardware speed ceiling on j1-j4 (~3.85 rad/s on 65.5:1 gearbox)
+VEL_LIMITS = np.array([3.85, 3.85, 3.85, 3.85, 25.76, 25.76], dtype=float)
 ARMATURE = np.array([0.02, 0.02, 0.02, 0.02, 0.005, 0.005], dtype=float)
 
 # Seated ball center in link6 frame: ee_link (0, 0, 0.091) + spoon_ball (0, 0, 0.150)
@@ -234,6 +235,12 @@ class BallThrowEnv:
 
     def step_torque(self, torque: np.ndarray) -> ThrowObs:
         tau = np.clip(np.asarray(torque, dtype=float), -EFFORT_LIMITS, EFFORT_LIMITS)
+        # Enforce real-hardware motor velocity ceiling (back-EMF / internal vel limit):
+        # prevent torque from accelerating a joint beyond VEL_LIMITS.
+        dq = self.data.qvel[:6]
+        over_pos = (dq >= VEL_LIMITS) & (tau > 0.0)
+        over_neg = (dq <= -VEL_LIMITS) & (tau < 0.0)
+        tau = np.where(over_pos | over_neg, 0.0, tau)
         self.data.ctrl[:6] = tau
         self._last_torque = tau.copy()
         mujoco.mj_step(self.model, self.data)
