@@ -152,7 +152,7 @@ def render_video(
         released = False
         prev_z = env.ball_pos[2]
 
-        for step in range(1500):
+        for step in range(4000):
             tau = ctrl.compute_torque(obs, t, q0=q0)
             obs = env.step_torque(tau)
             t += env.timestep

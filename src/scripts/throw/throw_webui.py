@@ -129,7 +129,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="card">
       <h2>2. MuJoCo Simulation Preview</h2>
-      <video id="vid" controls autoplay loop muted playsinline></video>
+      <video id="vid" controls autoplay muted playsinline></video>
       <div class="metrics">
         <div class="metric"><div class="k">Landed XY [m]</div><div id="mLand" class="v">—</div></div>
         <div class="metric"><div class="k">Error [cm]</div><div id="mErr" class="v">—</div></div>
